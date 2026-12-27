@@ -11,7 +11,7 @@
 | 구리 광석 1블록에서 원석 4개를 얻음 | 피드백이 남은 블록을 2개로 표시했다. [brain.test.ts:1251](../src/cognitive/conscious/brain.test.ts#L1251) |
 | 원목 채집 부분 완료 뒤 별도 이동 요청 처리 | `goToCoordinate`가 완료됐다. [brain.test.ts:1283](../src/cognitive/conscious/brain.test.ts#L1283) |
 
-### P1. 다른 플레이어가 새로 던진 같은 아이템도 수령으로 집계함
+### P2. 다른 플레이어가 새로 던진 같은 아이템도 수령으로 집계함
 
 봇이 빵을 던진 뒤 다른 플레이어가 빵을 던졌다. 수령자가 다른 플레이어의 빵만 줍는 이벤트를 발생시키자 `giveToPlayer()`가 성공했다. 처리기는 기존 드롭 ID만 제외하고 새 드롭은 아이템 종류로 일치 여부를 판단한다. [inventory.ts:421](../src/skills/inventory.ts#L421) · [inventory.ts:435](../src/skills/inventory.ts#L435)
 
