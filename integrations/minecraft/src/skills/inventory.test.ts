@@ -80,6 +80,7 @@ function fixture(options?: {
 }
 
 function expectCleanedUp(mineflayer: Mineflayer) {
+  expect(mineflayer.bot.listenerCount('entitySpawn')).toBe(0)
   expect(mineflayer.bot.listenerCount('itemDrop')).toBe(0)
   expect(mineflayer.bot.listenerCount('playerCollect')).toBe(0)
   expect(mineflayer.listenerCount('interrupt')).toBe(0)
@@ -211,6 +212,108 @@ describe('giveToPlayer collection', () => {
 
     await assertion
     expect(toss).toHaveBeenCalledTimes(1)
+    expectCleanedUp(mineflayer)
+  })
+
+  // ROOT CAUSE:
+  // onItemDrop tracked every new matching item without a tossed-quantity cap or origin check.
+  // onCollect also accepted untracked matching items by item type alone.
+  // Cap tracked drops to the tossed quantity, verify drop spawn origin against the bot, and ignore untracked collections.
+  it('returns DELIVERY_UNCONFIRMED when the recipient only collects a matching item dropped by another player after the bot tosses', async () => {
+    const otherDrop = entity(6, undefined, new Item(registry.itemsByName.bread.id, 1))
+    const { mineflayer, bot, recipient, drop, bread, toss } = fixture()
+
+    const result = giveToPlayer(mineflayer, 'bread', 'Alex', 1)
+    const assertion = expect(result).rejects.toMatchObject({
+      code: 'DELIVERY_UNCONFIRMED',
+      context: expect.objectContaining({
+        received: 0,
+        receiptConfirmed: false,
+        retryToss: false,
+      }),
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    bot.emit('itemDrop', drop)
+    bot.emit('itemDrop', otherDrop)
+    bot.emit('playerCollect', recipient, otherDrop)
+    await vi.advanceTimersByTimeAsync(3000)
+
+    await assertion
+    expect(toss).toHaveBeenCalledExactlyOnceWith(bread.type, null, 1)
+    expectCleanedUp(mineflayer)
+  })
+
+  it('ignores a matching item dropped near another player before the bot drop spawns', async () => {
+    const otherDrop = entity(6, undefined, new Item(registry.itemsByName.bread.id, 1))
+    const botDrop = entity(7, undefined, new Item(registry.itemsByName.bread.id, 1))
+    otherDrop.position = new Vec3(4, 65.3, 0)
+    botDrop.position = new Vec3(0, 65.3, 0)
+
+    const { mineflayer, bot, recipient, bystander, bread, toss } = fixture()
+    bot.entity = entity(100, 'Bot')
+    bystander.position = new Vec3(4, 64, 0)
+
+    const result = giveToPlayer(mineflayer, 'bread', 'Alex', 1)
+    const assertion = expect(result).rejects.toMatchObject({
+      code: 'DELIVERY_UNCONFIRMED',
+      context: expect.objectContaining({
+        received: 0,
+        receiptConfirmed: false,
+        retryToss: false,
+      }),
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    bot.emit('itemDrop', otherDrop)
+    bot.emit('itemDrop', botDrop)
+    bot.emit('playerCollect', recipient, otherDrop)
+    await vi.advanceTimersByTimeAsync(3000)
+
+    await assertion
+    expect(toss).toHaveBeenCalledExactlyOnceWith(bread.type, null, 1)
+    expectCleanedUp(mineflayer)
+  })
+
+  it('resolves when the recipient collects the bot drop after another player drops the same item first', async () => {
+    const otherDrop = entity(6, undefined, new Item(registry.itemsByName.bread.id, 1))
+    const botDrop = entity(7, undefined, new Item(registry.itemsByName.bread.id, 1))
+    otherDrop.position = new Vec3(4, 65.3, 0)
+    botDrop.position = new Vec3(0, 65.3, 0)
+
+    const { mineflayer, bot, recipient, bystander, bread, toss } = fixture()
+    bot.entity = entity(100, 'Bot')
+    bystander.position = new Vec3(4, 64, 0)
+
+    const result = giveToPlayer(mineflayer, 'bread', 'Alex', 1)
+    await vi.advanceTimersByTimeAsync(0)
+    bot.emit('itemDrop', otherDrop)
+    bot.emit('itemDrop', botDrop)
+    bot.emit('playerCollect', recipient, otherDrop)
+    bot.emit('playerCollect', recipient, botDrop)
+
+    await expect(result).resolves.toBeUndefined()
+    expect(toss).toHaveBeenCalledExactlyOnceWith(bread.type, null, 1)
+    expectCleanedUp(mineflayer)
+  })
+
+  it('returns DELIVERY_UNCONFIRMED when the recipient collects an untracked matching drop', async () => {
+    const otherDrop = entity(6, undefined, new Item(registry.itemsByName.bread.id, 1))
+    const { mineflayer, bot, recipient, bread, toss } = fixture()
+
+    const result = giveToPlayer(mineflayer, 'bread', 'Alex', 1)
+    const assertion = expect(result).rejects.toMatchObject({
+      code: 'DELIVERY_UNCONFIRMED',
+      context: expect.objectContaining({
+        received: 0,
+        receiptConfirmed: false,
+        retryToss: false,
+      }),
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    bot.emit('playerCollect', recipient, otherDrop)
+    await vi.advanceTimersByTimeAsync(3000)
+
+    await assertion
+    expect(toss).toHaveBeenCalledExactlyOnceWith(bread.type, null, 1)
     expectCleanedUp(mineflayer)
   })
 

@@ -8,6 +8,15 @@ import { withContainer } from './containers'
 import { goToPlayer, goToPosition } from './movement'
 import { getNearestBlock } from './world'
 
+/** Standing player eye height used when an entity omits `eyeHeight`. */
+const DEFAULT_PLAYER_EYE_HEIGHT = 1.62
+/** Vertical offset below eye level where tossed item entities spawn. */
+const ITEM_DROP_EYE_OFFSET = 0.3
+/** Maximum distance from the bot drop origin for a newly spawned drop to match this toss. */
+const MAX_BOT_DROP_SPAWN_DISTANCE = 2.5
+/** Margin before another player is treated as the closer origin of a spawned drop. */
+const OTHER_PLAYER_CLOSER_MARGIN = 0.5
+
 export async function equip(mineflayer: Mineflayer, itemName: string): Promise<boolean> {
   const item = mineflayer.bot.inventory.slots.find(slot => slot && slot.name === itemName)
   if (!item) {
@@ -50,6 +59,69 @@ interface DroppedItemInfo {
   type?: number
   name?: string
   count: number
+}
+
+interface Point3D {
+  x: number
+  y: number
+  z: number
+}
+
+function distance3D(a: Point3D, b: Point3D): number {
+  return Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z)
+}
+
+function distanceToPlayerDropOrigin(dropPos: Point3D, actor: Entity & { eyeHeight?: number }): number {
+  const eyeHeight = typeof actor.eyeHeight === 'number' ? actor.eyeHeight : DEFAULT_PLAYER_EYE_HEIGHT
+  const eyeDropPos: Point3D = {
+    x: actor.position.x,
+    y: actor.position.y + eyeHeight - ITEM_DROP_EYE_OFFSET,
+    z: actor.position.z,
+  }
+  return Math.min(distance3D(dropPos, actor.position), distance3D(dropPos, eyeDropPos))
+}
+
+function isDropOriginConsistentWithBot(mineflayer: Mineflayer, dropPos?: Point3D): boolean {
+  // Without drop or bot coordinates, fall back to the tossed-quantity budget and tracked-ID matching.
+  if (!dropPos || !mineflayer.bot.entity?.position)
+    return true
+
+  const botEntity = mineflayer.bot.entity
+  const distanceToBot = distanceToPlayerDropOrigin(dropPos, botEntity)
+  if (distanceToBot > MAX_BOT_DROP_SPAWN_DISTANCE)
+    return false
+
+  const candidates = new Set<Entity>()
+  for (const entity of Object.values(mineflayer.bot.entities ?? {})) {
+    if (entity)
+      candidates.add(entity)
+  }
+  for (const player of Object.values(mineflayer.bot.players ?? {})) {
+    if (player?.entity)
+      candidates.add(player.entity)
+  }
+
+  for (const candidate of candidates) {
+    if (!candidate.position)
+      continue
+    if (candidate === botEntity)
+      continue
+    if (botEntity.id !== undefined && candidate.id === botEntity.id)
+      continue
+    if (mineflayer.bot.username && candidate.username === mineflayer.bot.username)
+      continue
+    if (botEntity.username && candidate.username === botEntity.username)
+      continue
+
+    const isPlayer = candidate.type === 'player' || (typeof candidate.username === 'string' && candidate.username.length > 0)
+    if (!isPlayer)
+      continue
+
+    if (distanceToPlayerDropOrigin(dropPos, candidate) + OTHER_PLAYER_CLOSER_MARGIN < distanceToBot)
+      return false
+  }
+
+  return true
 }
 
 function extractDroppedItemInfo(mineflayer: Mineflayer, entity: Entity): DroppedItemInfo | null {
@@ -107,12 +179,13 @@ function extractDroppedItemInfo(mineflayer: Mineflayer, entity: Entity): Dropped
   return null
 }
 
-export async function discard(
+async function discardItems(
   mineflayer: Mineflayer,
   itemName: string,
   num = -1,
   options?: DiscardOptions,
-): Promise<boolean> {
+  onTossStart?: (count: number) => void,
+): Promise<number> {
   const externalSignal = options?.signal
   const localAbort = new AbortController()
   let interruptReason: string | undefined
@@ -150,6 +223,8 @@ export async function discard(
       }
 
       const toDiscard = num === -1 ? item.count : Math.min(num - discarded, item.count)
+      // Reserve the drop budget before tossing so itemDrop events emitted mid-toss are recognized.
+      onTossStart?.(toDiscard)
       await mineflayer.bot.toss(item.type, null, toDiscard)
       discarded += toDiscard
 
@@ -166,18 +241,28 @@ export async function discard(
       }
     }
 
-    if (discarded === 0) {
-      log(mineflayer, `You do not have any ${itemName} to discard.`)
-      return false
-    }
-
-    log(mineflayer, `Discarded ${discarded} ${itemName}.`)
-    return true
+    return discarded
   }
   finally {
     mineflayer.off?.('interrupt', recordInterrupt)
     externalSignal?.removeEventListener('abort', onAbort)
   }
+}
+
+export async function discard(
+  mineflayer: Mineflayer,
+  itemName: string,
+  num = -1,
+  options?: DiscardOptions,
+): Promise<boolean> {
+  const discarded = await discardItems(mineflayer, itemName, num, options)
+  if (discarded === 0) {
+    log(mineflayer, `You do not have any ${itemName} to discard.`)
+    return false
+  }
+
+  log(mineflayer, `Discarded ${discarded} ${itemName}.`)
+  return true
 }
 
 export async function putInChest(mineflayer: Mineflayer, itemName: string, num = -1): Promise<boolean> {
@@ -367,11 +452,15 @@ async function dropItemsAndWaitForCollection(
   return new Promise((resolve, reject) => {
     let settled = false
     let tossingFinished = false
+    let expectedDropCount = 0
+    let totalTrackedCount = 0
     let receivedCount = 0
     const trackedDrops = new Map<number, number>()
+    const spawnOriginChecks = new Map<number, boolean>()
     const countedEntityIds = new Set<number>()
 
     let timeout: ReturnType<typeof setTimeout> | null = null
+    let onEntitySpawn: (entity: Entity) => void = () => {}
     let onItemDrop: (entity: Entity) => void = () => {}
     let onCollect: (collector: Entity, collected?: Entity) => void = () => {}
     let onInterrupt: (reason?: string) => void = () => {}
@@ -382,6 +471,7 @@ async function dropItemsAndWaitForCollection(
         clearTimeout(timeout)
         timeout = null
       }
+      mineflayer.bot.removeListener('entitySpawn', onEntitySpawn)
       mineflayer.bot.removeListener('itemDrop', onItemDrop)
       mineflayer.bot.removeListener('playerCollect', onCollect)
       mineflayer.removeListener('interrupt', onInterrupt)
@@ -418,17 +508,53 @@ async function dropItemsAndWaitForCollection(
       }))
     }
 
+    onEntitySpawn = (entity: Entity) => {
+      if (!entity || existingEntityIds.has(entity.id) || !entity.position)
+        return
+      // Capture spawn origin before motion or pickup can move the drop away from its thrower.
+      if (entity.name === 'item' || entity.name === 'item_stack' || entity.type === 'object' || entity.type === 'other')
+        spawnOriginChecks.set(entity.id, isDropOriginConsistentWithBot(mineflayer, entity.position))
+    }
+
     onItemDrop = (entity: Entity) => {
       if (!entity || existingEntityIds.has(entity.id))
         return
+
+      // Ignore drops that spawned outside the bot origin or closer to another player.
+      const originConsistent = spawnOriginChecks.has(entity.id)
+        ? spawnOriginChecks.get(entity.id)!
+        : isDropOriginConsistentWithBot(mineflayer, entity.position)
+      if (!originConsistent)
+        return
+
       const info = extractDroppedItemInfo(mineflayer, entity)
       if (info) {
         if (!matchesExpectedItem(info))
           return
+        const remainingBudget = expectedDropCount - totalTrackedCount
+        const previousTracked = trackedDrops.get(entity.id)
+        if (previousTracked !== undefined) {
+          if (info.count > previousTracked && remainingBudget > 0) {
+            const delta = Math.min(info.count - previousTracked, remainingBudget)
+            trackedDrops.set(entity.id, previousTracked + delta)
+            totalTrackedCount += delta
+          }
+          return
+        }
+        // Ignore new drops once the tossed quantity budget for this delivery is full.
+        if (remainingBudget <= 0 || info.count > remainingBudget)
+          return
         trackedDrops.set(entity.id, info.count)
+        totalTrackedCount += info.count
       }
       else if (entity.name === 'item') {
+        if (trackedDrops.has(entity.id))
+          return
+        const remainingBudget = expectedDropCount - totalTrackedCount
+        if (remainingBudget <= 0)
+          return
         trackedDrops.set(entity.id, 1)
+        totalTrackedCount += 1
       }
     }
 
@@ -438,21 +564,16 @@ async function dropItemsAndWaitForCollection(
       if (existingEntityIds.has(collected.id) || countedEntityIds.has(collected.id))
         return
 
-      const info = extractDroppedItemInfo(mineflayer, collected)
-      let matchedCount: number
-      if (info) {
-        if (!matchesExpectedItem(info))
-          return
-        matchedCount = info.count
-      }
-      else if (trackedDrops.has(collected.id)) {
-        matchedCount = trackedDrops.get(collected.id)!
-      }
-      else {
-        // Ignore unidentifiable drops that were not correlated with this toss.
+      // Ignore untracked drops so another player's item cannot satisfy this delivery by type alone.
+      const trackedCountForEntity = trackedDrops.get(collected.id)
+      if (trackedCountForEntity === undefined)
         return
-      }
 
+      const info = extractDroppedItemInfo(mineflayer, collected)
+      if (info && !matchesExpectedItem(info))
+        return
+
+      const matchedCount = info ? Math.min(trackedCountForEntity, info.count) : trackedCountForEntity
       countedEntityIds.add(collected.id)
       receivedCount += matchedCount
       if (tossingFinished && receivedCount >= num) {
@@ -475,12 +596,21 @@ async function dropItemsAndWaitForCollection(
     }
 
     // Register listeners before tossing so pickups emitted mid-toss are correlated and multi-stack tosses stop on cancel.
+    mineflayer.bot.on('entitySpawn', onEntitySpawn)
     mineflayer.bot.on('itemDrop', onItemDrop)
     mineflayer.bot.on('playerCollect', onCollect)
     mineflayer.once('interrupt', onInterrupt)
     externalSignal?.addEventListener('abort', onAbort, { once: true })
 
-    void discard(mineflayer, itemType, num, { signal: localAbort.signal })
+    void discardItems(
+      mineflayer,
+      itemType,
+      num,
+      { signal: localAbort.signal },
+      (count) => {
+        expectedDropCount += count
+      },
+    )
       .then((discarded) => {
         if (settled)
           return
@@ -488,11 +618,13 @@ async function dropItemsAndWaitForCollection(
           triggerInterrupt(interruptReason)
           return
         }
-        if (!discarded) {
+        if (discarded === 0) {
+          log(mineflayer, `You do not have any ${itemType} to discard.`)
           finishReject(new ActionError('ITEM_NOT_FOUND', `You do not have any ${itemType} to give`, { item: itemType }))
           return
         }
 
+        log(mineflayer, `Discarded ${discarded} ${itemType}.`)
         tossingFinished = true
         if (receivedCount >= num) {
           log(mineflayer, `${username} received ${receivedCount} ${itemType}.`)
