@@ -211,119 +211,226 @@ export async function placeBlock(
 }
 
 /**
- * Break a block at the given position.
- * @param mineflayer The mineflayer instance.
- * @param x The x coordinate.
- * @param y The y coordinate.
- * @param z The z coordinate.
- * @throws {ActionError} When the block is unbreakable or missing tools.
+ * Throwing action-layer contract for breaking a block at the given position.
+ * Throws `ActionError` on missing/unbreakable targets, navigation failure, missing tools,
+ * digging errors, or interruption. For the boolean low-level skill helper, use `skills/blocks.ts`.
  */
 export async function breakBlockAt(
   mineflayer: Mineflayer,
   x: number,
   y: number,
   z: number,
+  options?: { signal?: AbortSignal },
 ): Promise<void> {
   if (x == null || y == null || z == null) {
     throw new ActionError('UNKNOWN', 'Invalid position to break block at')
   }
 
-  // Calculate the block position by rounding down the coordinates
-  const blockPos = new Vec3(Math.floor(x), Math.floor(y), Math.floor(z))
-  logger.log(`Attempting to break block at ${blockPos}`)
+  const externalSignal = options?.signal
+  const localAbort = new AbortController()
+  let interruptReason: string | undefined
 
-  // Log bot position
-  const botPos = mineflayer.bot.entity.position
-  logger.log(`Bot position: ${botPos.x.toFixed(1)}, ${botPos.y.toFixed(1)}, ${botPos.z.toFixed(1)}`)
-
-  // Calculate the actual block under the bot's feet
-  const feetPos = new Vec3(Math.floor(botPos.x), Math.floor(botPos.y - 1), Math.floor(botPos.z))
-  logger.log(`Actual block under feet: ${feetPos}`)
-
-  // Use the provided position directly
-  const targetPos = blockPos
-
-  const block = mineflayer.bot.blockAt(targetPos)
-  if (!block) {
-    logger.log(`No block found at position ${targetPos}.`)
-    throw new ActionError('TARGET_NOT_FOUND', `No block found at position ${targetPos}`, { position: targetPos })
+  const recordInterrupt = (reason?: string) => {
+    if (typeof reason === 'string' && reason.trim() && !interruptReason)
+      interruptReason = reason.trim()
+    localAbort.abort(interruptReason)
   }
 
-  logger.log(`Found block: ${block.name} at ${block.position}`)
+  const onAbort = () => {
+    const raw = typeof externalSignal?.reason === 'string' ? externalSignal.reason : undefined
+    recordInterrupt(raw)
+  }
 
-  if (block.name !== 'air' && block.name !== 'water' && block.name !== 'lava') {
-    const distance = mineflayer.bot.entity.position.distanceTo(block.position)
-    logger.log(`Distance to block: ${distance.toFixed(2)}`)
+  if (externalSignal?.aborted)
+    onAbort()
 
-    // Log game mode
-    logger.log(`Game mode: ${mineflayer.bot.game.gameMode}`)
+  mineflayer.once?.('interrupt', recordInterrupt)
+  externalSignal?.addEventListener('abort', onAbort, { once: true })
 
-    if (distance > 4.5) {
-      logger.log(`Moving to block position ${targetPos}`)
-      await goToPosition(mineflayer, targetPos.x, targetPos.y, targetPos.z)
+  try {
+    if (localAbort.signal.aborted) {
+      throw new ActionError('INTERRUPTED', 'Interrupted before breaking block', {
+        position: new Vec3(Math.floor(x), Math.floor(y), Math.floor(z)),
+        reason: interruptReason ?? 'cancelled',
+      })
     }
 
-    if (mineflayer.bot.game.gameMode !== 'creative') {
-      logger.log(`Equipping tool for block: ${block.name}`)
-      await mineflayer.bot.tool.equipForBlock(block)
-      const heldItem = mineflayer.bot.heldItem
-      logger.log(`Held item: ${heldItem?.name || 'none'}`)
-      const itemId = heldItem ? heldItem.type : null
-      logger.log(`Can harvest block: ${block.canHarvest(itemId)}`)
-      if (!block.canHarvest(itemId)) {
-        logger.log(`Don't have right tools to break ${block.name}.`)
-        throw new ActionError('RESOURCE_MISSING', `Don't have right tools to break ${block.name}`, { blockType: block.name })
+    // Calculate the block position by rounding down the coordinates
+    const blockPos = new Vec3(Math.floor(x), Math.floor(y), Math.floor(z))
+    logger.log(`Attempting to break block at ${blockPos}`)
+
+    // Log bot position
+    const botPos = mineflayer.bot.entity.position
+    logger.log(`Bot position: ${botPos.x.toFixed(1)}, ${botPos.y.toFixed(1)}, ${botPos.z.toFixed(1)}`)
+
+    // Calculate the actual block under the bot's feet
+    const feetPos = new Vec3(Math.floor(botPos.x), Math.floor(botPos.y - 1), Math.floor(botPos.z))
+    logger.log(`Actual block under feet: ${feetPos}`)
+
+    // Use the provided position directly
+    const targetPos = blockPos
+
+    const block = mineflayer.bot.blockAt(targetPos)
+    if (!block) {
+      logger.log(`No block found at position ${targetPos}.`)
+      throw new ActionError('TARGET_NOT_FOUND', `No block found at position ${targetPos}`, { position: targetPos })
+    }
+
+    logger.log(`Found block: ${block.name} at ${block.position}`)
+
+    if (block.name !== 'air' && block.name !== 'water' && block.name !== 'lava') {
+      const distance = mineflayer.bot.entity.position.distanceTo(block.position)
+      logger.log(`Distance to block: ${distance.toFixed(2)}`)
+
+      // Log game mode
+      logger.log(`Game mode: ${mineflayer.bot.game.gameMode}`)
+
+      if (distance > 4.5) {
+        logger.log(`Moving to block position ${targetPos}`)
+        const navResult = await goToPosition(mineflayer, targetPos.x, targetPos.y, targetPos.z)
+        if (localAbort.signal.aborted) {
+          throw new ActionError('INTERRUPTED', `Interrupted while moving to ${targetPos}`, {
+            position: targetPos,
+            reason: interruptReason ?? 'cancelled',
+          })
+        }
+        if (!navResult.ok) {
+          throw new ActionError('NAVIGATION_FAILED', navResult.message, {
+            position: targetPos,
+            reason: navResult.reason,
+          })
+        }
+      }
+
+      if (mineflayer.bot.game.gameMode !== 'creative') {
+        logger.log(`Equipping tool for block: ${block.name}`)
+        await mineflayer.bot.tool.equipForBlock(block)
+        if (localAbort.signal.aborted) {
+          throw new ActionError('INTERRUPTED', `Interrupted while equipping tool for ${block.name}`, {
+            blockType: block.name,
+            position: targetPos,
+            reason: interruptReason ?? 'cancelled',
+          })
+        }
+        const heldItem = mineflayer.bot.heldItem
+        logger.log(`Held item: ${heldItem?.name || 'none'}`)
+        const itemId = heldItem ? heldItem.type : null
+        logger.log(`Can harvest block: ${block.canHarvest(itemId)}`)
+        if (!block.canHarvest(itemId)) {
+          logger.log(`Don't have right tools to break ${block.name}.`)
+          throw new ActionError('RESOURCE_MISSING', `Don't have right tools to break ${block.name}`, { blockType: block.name })
+        }
+      }
+
+      logger.log(`Can dig block: ${mineflayer.bot.canDigBlock(block)}`)
+      if (!mineflayer.bot.canDigBlock(block)) {
+        logger.log(`Cannot break ${block.name} at ${targetPos}.`)
+        throw new ActionError('UNKNOWN', `Cannot break ${block.name} at ${targetPos}`, { blockType: block.name, position: targetPos })
+      }
+
+      logger.log(`Looking at block ${block.position}`)
+      await mineflayer.bot.lookAt(block.position, true) // Ensure the bot has finished turning
+      if (localAbort.signal.aborted) {
+        throw new ActionError('INTERRUPTED', `Interrupted while aiming at ${block.name}`, {
+          blockType: block.name,
+          position: targetPos,
+          reason: interruptReason ?? 'cancelled',
+        })
+      }
+      await sleepWithAbort(500, localAbort.signal)
+      if (localAbort.signal.aborted) {
+        throw new ActionError('INTERRUPTED', `Interrupted before digging ${block.name}`, {
+          blockType: block.name,
+          position: targetPos,
+          reason: interruptReason ?? 'cancelled',
+        })
+      }
+
+      try {
+        logger.log(`Starting to dig block ${block.name} at ${block.position}`)
+        // Increase digging time to ensure block is fully broken
+        await mineflayer.bot.dig(block, true)
+        if (localAbort.signal.aborted) {
+          throw new ActionError('INTERRUPTED', `Interrupted while digging ${block.name}`, {
+            blockType: block.name,
+            position: targetPos,
+            reason: interruptReason ?? 'cancelled',
+          })
+        }
+        await sleepWithAbort(1000, localAbort.signal) // Wait for block to break
+        if (localAbort.signal.aborted) {
+          throw new ActionError('INTERRUPTED', `Interrupted after digging ${block.name}`, {
+            blockType: block.name,
+            position: targetPos,
+            reason: interruptReason ?? 'cancelled',
+          })
+        }
+        logger.log(
+          `Successfully broke ${block.name} at x:${targetPos.x.toFixed(1)}, y:${targetPos.y.toFixed(
+            1,
+          )}, z:${targetPos.z.toFixed(1)}.`,
+        )
+
+        // Verify block is actually broken
+        const afterBlock = mineflayer.bot.blockAt(targetPos)
+        logger.log(`Block after digging: ${afterBlock?.name || 'air'}`)
+
+        // If block is still there, try again
+        if (afterBlock && afterBlock.name !== 'air') {
+          logger.log(`Block still exists, trying again...`)
+          await mineflayer.bot.lookAt(afterBlock.position, true)
+          if (localAbort.signal.aborted) {
+            throw new ActionError('INTERRUPTED', `Interrupted while retrying dig for ${afterBlock.name}`, {
+              blockType: afterBlock.name,
+              position: targetPos,
+              reason: interruptReason ?? 'cancelled',
+            })
+          }
+          await sleepWithAbort(500, localAbort.signal)
+          if (localAbort.signal.aborted) {
+            throw new ActionError('INTERRUPTED', `Interrupted while retrying dig for ${afterBlock.name}`, {
+              blockType: afterBlock.name,
+              position: targetPos,
+              reason: interruptReason ?? 'cancelled',
+            })
+          }
+          await mineflayer.bot.dig(afterBlock, true)
+          if (localAbort.signal.aborted) {
+            throw new ActionError('INTERRUPTED', `Interrupted while retrying dig for ${afterBlock.name}`, {
+              blockType: afterBlock.name,
+              position: targetPos,
+              reason: interruptReason ?? 'cancelled',
+            })
+          }
+          await sleepWithAbort(1000, localAbort.signal)
+          const afterBlock2 = mineflayer.bot.blockAt(targetPos)
+          logger.log(`Block after second attempt: ${afterBlock2?.name || 'air'}`)
+        }
+      }
+      catch (err) {
+        if (localAbort.signal.aborted || (err instanceof ActionError && err.code === 'INTERRUPTED')) {
+          throw new ActionError('INTERRUPTED', `Interrupted while digging ${block.name}`, {
+            blockType: block.name,
+            position: targetPos,
+            reason: interruptReason ?? 'cancelled',
+          })
+        }
+        console.error(`Failed to dig the block: ${err}`)
+        throw new ActionError('UNKNOWN', `Failed to dig the block: ${String(err)}`, { blockType: block.name, position: targetPos, error: String(err) })
       }
     }
-
-    logger.log(`Can dig block: ${mineflayer.bot.canDigBlock(block)}`)
-    if (!mineflayer.bot.canDigBlock(block)) {
-      logger.log(`Cannot break ${block.name} at ${targetPos}.`)
-      throw new ActionError('UNKNOWN', `Cannot break ${block.name} at ${targetPos}`, { blockType: block.name, position: targetPos })
-    }
-
-    logger.log(`Looking at block ${block.position}`)
-    await mineflayer.bot.lookAt(block.position, true) // Ensure the bot has finished turning
-    await sleep(500)
-
-    try {
-      logger.log(`Starting to dig block ${block.name} at ${block.position}`)
-      // Increase digging time to ensure block is fully broken
-      await mineflayer.bot.dig(block, true)
-      await sleep(1000) // Wait for block to break
+    else {
       logger.log(
-        `Successfully broke ${block.name} at x:${targetPos.x.toFixed(1)}, y:${targetPos.y.toFixed(
+        `Skipping block at x:${targetPos.x.toFixed(1)}, y:${targetPos.y.toFixed(1)}, z:${targetPos.z.toFixed(
           1,
-        )}, z:${targetPos.z.toFixed(1)}.`,
+        )} because it is ${block.name}.`,
       )
-
-      // Verify block is actually broken
-      const afterBlock = mineflayer.bot.blockAt(targetPos)
-      logger.log(`Block after digging: ${afterBlock?.name || 'air'}`)
-
-      // If block is still there, try again
-      if (afterBlock && afterBlock.name !== 'air') {
-        logger.log(`Block still exists, trying again...`)
-        await mineflayer.bot.lookAt(afterBlock.position, true)
-        await sleep(500)
-        await mineflayer.bot.dig(afterBlock, true)
-        await sleep(1000)
-        const afterBlock2 = mineflayer.bot.blockAt(targetPos)
-        logger.log(`Block after second attempt: ${afterBlock2?.name || 'air'}`)
-      }
-    }
-    catch (err) {
-      console.error(`Failed to dig the block: ${err}`)
-      throw new ActionError('UNKNOWN', `Failed to dig the block: ${String(err)}`, { blockType: block.name, position: targetPos, error: String(err) })
+      throw new ActionError('UNKNOWN', `Cannot break ${block.name} block`, { blockType: block.name, position: targetPos })
     }
   }
-  else {
-    logger.log(
-      `Skipping block at x:${targetPos.x.toFixed(1)}, y:${targetPos.y.toFixed(1)}, z:${targetPos.z.toFixed(
-        1,
-      )} because it is ${block.name}.`,
-    )
-    throw new ActionError('UNKNOWN', `Cannot break ${block.name} block`, { blockType: block.name, position: targetPos })
+  finally {
+    mineflayer.off?.('interrupt', recordInterrupt)
+    externalSignal?.removeEventListener('abort', onAbort)
   }
 }
 
@@ -430,8 +537,15 @@ export async function tillAndSow(
   }
 }
 
+export interface PickupNearbyItemsResult {
+  ok: boolean
+  interrupted: boolean
+  reason?: string
+  pickedUp: number
+}
+
 /**
- * Pick up nearby items.
+ * Pick up nearby items while preserving interruption and navigation failure reasons.
  * @param mineflayer The mineflayer instance.
  * @param distance The maximum distance to pick up items. Default is 8.
  */
@@ -439,22 +553,38 @@ export async function pickupNearbyItems(
   mineflayer: Mineflayer,
   distance = 8,
   options?: { signal?: AbortSignal },
-): Promise<boolean> {
+): Promise<PickupNearbyItemsResult> {
   const externalSignal = options?.signal
   const localAbort = new AbortController()
-  if (externalSignal?.aborted)
-    localAbort.abort()
+  let interruptReason: string | undefined
 
-  const onInterrupt = () => {
-    localAbort.abort()
+  const recordInterrupt = (reason?: string) => {
+    if (typeof reason === 'string' && reason.trim() && !interruptReason)
+      interruptReason = reason.trim()
+    localAbort.abort(interruptReason)
   }
 
-  mineflayer.once?.('interrupt', onInterrupt)
-  externalSignal?.addEventListener('abort', onInterrupt, { once: true })
+  const onAbort = () => {
+    const raw = typeof externalSignal?.reason === 'string' ? externalSignal.reason : undefined
+    recordInterrupt(raw)
+  }
 
+  if (externalSignal?.aborted)
+    onAbort()
+
+  mineflayer.once?.('interrupt', recordInterrupt)
+  externalSignal?.addEventListener('abort', onAbort, { once: true })
+
+  let pickedUp = 0
   try {
-    if (localAbort.signal.aborted)
-      return false
+    if (localAbort.signal.aborted) {
+      return {
+        ok: false,
+        interrupted: true,
+        reason: interruptReason ?? 'interrupted',
+        pickedUp,
+      }
+    }
 
     const getNearestItem = (bot: Bot) =>
       bot.nearestEntity(
@@ -465,15 +595,34 @@ export async function pickupNearbyItems(
       )
     let nearestItem = getNearestItem(mineflayer.bot)
 
-    let pickedUp = 0
     while (nearestItem && !localAbort.signal.aborted) {
       const navResult = await patchedGoto(mineflayer.bot, new pathfinder.goals.GoalFollow(nearestItem, 0.8))
-      if (localAbort.signal.aborted || (!navResult.ok && navResult.reason === 'interrupted'))
-        return false
+      if (localAbort.signal.aborted || (!navResult.ok && navResult.reason === 'interrupted')) {
+        return {
+          ok: false,
+          interrupted: true,
+          reason: interruptReason ?? 'interrupted',
+          pickedUp,
+        }
+      }
+      if (!navResult.ok) {
+        return {
+          ok: false,
+          interrupted: false,
+          reason: navResult.reason,
+          pickedUp,
+        }
+      }
 
       await sleepWithAbort(500, localAbort.signal)
-      if (localAbort.signal.aborted)
-        return false
+      if (localAbort.signal.aborted) {
+        return {
+          ok: false,
+          interrupted: true,
+          reason: interruptReason ?? 'interrupted',
+          pickedUp,
+        }
+      }
 
       const prev = nearestItem
       nearestItem = getNearestItem(mineflayer.bot)
@@ -483,10 +632,14 @@ export async function pickupNearbyItems(
       pickedUp++
     }
     logger.log(`Picked up ${pickedUp} items.`)
-    return !localAbort.signal.aborted
+    return {
+      ok: true,
+      interrupted: false,
+      pickedUp,
+    }
   }
   finally {
-    mineflayer.off?.('interrupt', onInterrupt)
-    externalSignal?.removeEventListener('abort', onInterrupt)
+    mineflayer.off?.('interrupt', recordInterrupt)
+    externalSignal?.removeEventListener('abort', onAbort)
   }
 }

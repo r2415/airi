@@ -316,7 +316,7 @@ describe('reflexRuntime async behavior slot locking', () => {
     expect(pvpStop).toHaveBeenCalledTimes(1)
     expect(stopDigging).toHaveBeenCalledTimes(1)
     expect(deactivateItem).toHaveBeenCalledTimes(1)
-    expect(bot.emit).toHaveBeenCalledWith('interrupt')
+    expect(bot.emit).toHaveBeenCalledWith('interrupt', 'hazard_escape')
 
     rejectEat(new Error('consume cancelled'))
     await Promise.resolve()

@@ -229,7 +229,10 @@ export async function smeltItem(mineflayer: Mineflayer, itemName: string, num = 
       return
 
     try {
-      await collectBlock(mineflayer, 'furnace', 1)
+      const cleanupResult = await collectBlock(mineflayer, 'furnace', 1)
+      if (cleanupResult.acquired <= 0) {
+        logger.log(`Temporary furnace cleanup did not recover furnace (${cleanupResult.status}: ${cleanupResult.reason})`)
+      }
     }
     catch (err) {
       logger.log(`Failed to recollect temporary furnace: ${err}`)

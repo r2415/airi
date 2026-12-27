@@ -344,7 +344,7 @@ export class ReflexRuntime {
     }
 
     if (behavior.canPreempt) {
-      interruptBotBody(bot)
+      interruptBotBody(bot, behavior.id === 'escape-hazard' ? 'hazard_escape' : behavior.id)
     }
 
     const runId = ++this.runSeq

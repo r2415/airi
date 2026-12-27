@@ -228,7 +228,12 @@ describe('collection routes', () => {
     if (navigation.goal)
       failPath()
     await vi.advanceTimersByTimeAsync(1)
-    expect(await run).toBe(0)
+    expect(await run).toMatchObject({
+      status: 'failed',
+      reason: 'unreachable',
+      broken: 0,
+      acquired: 0,
+    })
     expect(navigation.setGoal.mock.calls.filter(([goal]) => goal != null)).toHaveLength(1)
   })
 
@@ -247,7 +252,11 @@ describe('collection routes', () => {
     navigation.setGoal(null)
     await vi.advanceTimersByTimeAsync(10)
 
-    expect(await pickup).toBe(false)
+    expect(await pickup).toMatchObject({
+      ok: false,
+      interrupted: true,
+      pickedUp: 0,
+    })
     expect(navigation.setGoal.mock.calls.filter(([goal]) => goal != null)).toHaveLength(1)
     expect(emitter.listenerCount('interrupt')).toBe(0)
   })
@@ -291,7 +300,12 @@ describe('collection routes', () => {
     resolveDig()
     await vi.advanceTimersByTimeAsync(10)
 
-    expect(await run).toBe(0)
+    expect(await run).toMatchObject({
+      status: 'cancelled',
+      interrupted: true,
+      broken: 0,
+      acquired: 0,
+    })
     expect(nearestEntity).not.toHaveBeenCalled()
     expect(emitter.listenerCount('interrupt')).toBe(0)
   })
@@ -386,7 +400,12 @@ describe('collection routes', () => {
     resolveEquip()
     await vi.advanceTimersByTimeAsync(10)
 
-    expect(await run).toBe(0)
+    expect(await run).toMatchObject({
+      status: 'cancelled',
+      interrupted: true,
+      broken: 0,
+      acquired: 0,
+    })
     expect(dig).not.toHaveBeenCalled()
     expect(nearestEntity).not.toHaveBeenCalled()
     expect(emitter.listenerCount('interrupt')).toBe(0)

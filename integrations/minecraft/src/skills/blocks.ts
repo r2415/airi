@@ -1,3 +1,5 @@
+import type { Block } from 'prismarine-block'
+
 import type { Mineflayer } from '../libs/mineflayer'
 import type { BlockFace } from './base'
 
@@ -19,7 +21,10 @@ export interface BreakBlockOptions {
 }
 
 /**
- * Break a block at the specified position
+ * Low-level boolean contract for breaking a block at the specified position.
+ * Returns `true` only when digging completed without abort; returns `false`
+ * when the target is missing or unbreakable, unreachable, unharvestable, or aborted.
+ * For the throwing action-layer contract, use `actions/world-interactions.ts`.
  */
 export async function breakBlockAt(
   mineflayer: Mineflayer,
@@ -47,7 +52,7 @@ export async function breakBlockAt(
       return false
 
     const block = mineflayer.bot.blockAt(new Vec3(x, y, z))
-    if (isUnbreakableBlock(block))
+    if (!block || isUnbreakableBlock(block))
       return false
 
     if (mineflayer.allowCheats) {
@@ -76,7 +81,7 @@ function validatePosition(x: number, y: number, z: number) {
   }
 }
 
-function isUnbreakableBlock(block: any): boolean {
+function isUnbreakableBlock(block: Block): boolean {
   return block.name === 'air' || block.name === 'water' || block.name === 'lava'
 }
 
@@ -86,7 +91,7 @@ async function breakWithCheats(mineflayer: Mineflayer, x: number, y: number, z: 
   return true
 }
 
-async function moveIntoRange(mineflayer: Mineflayer, block: any, signal?: AbortSignal): Promise<boolean> {
+async function moveIntoRange(mineflayer: Mineflayer, block: Block, signal?: AbortSignal): Promise<boolean> {
   if (signal?.aborted)
     return false
 
@@ -97,7 +102,7 @@ async function moveIntoRange(mineflayer: Mineflayer, block: any, signal?: AbortS
     movements.allowSprinting = false
     mineflayer.bot.pathfinder.setMovements(movements)
     const navResult = await patchedGoto(mineflayer.bot, new goals.GoalNear(pos.x, pos.y, pos.z, 4))
-    if (signal?.aborted || (!navResult.ok && navResult.reason === 'interrupted'))
+    if (signal?.aborted || !navResult.ok)
       return false
   }
 
@@ -106,7 +111,7 @@ async function moveIntoRange(mineflayer: Mineflayer, block: any, signal?: AbortS
 
 async function breakInCreative(
   mineflayer: Mineflayer,
-  block: any,
+  block: Block,
   x: number,
   y: number,
   z: number,
@@ -114,7 +119,16 @@ async function breakInCreative(
 ): Promise<boolean> {
   if (signal.aborted)
     return false
-  await mineflayer.bot.dig(block, true)
+  if (typeof mineflayer.bot.canDigBlock === 'function' && !mineflayer.bot.canDigBlock(block))
+    return false
+  try {
+    await mineflayer.bot.dig(block, true)
+  }
+  catch (err) {
+    if (signal.aborted)
+      return false
+    throw err
+  }
   if (signal.aborted)
     return false
   log(mineflayer, `Broke ${block.name} at x:${x.toFixed(1)}, y:${y.toFixed(1)}, z:${z.toFixed(1)}.`)
@@ -123,7 +137,7 @@ async function breakInCreative(
 
 async function breakInSurvival(
   mineflayer: Mineflayer,
-  block: any,
+  block: Block,
   x: number,
   y: number,
   z: number,
@@ -136,15 +150,25 @@ async function breakInSurvival(
   if (signal.aborted)
     return false
 
-  const itemId = mineflayer.bot.heldItem?.type
+  const itemId = mineflayer.bot.heldItem?.type ?? null
   if (!block.canHarvest(itemId)) {
     log(mineflayer, `Don't have right tools to break ${block.name}.`)
     return false
   }
 
+  if (typeof mineflayer.bot.canDigBlock === 'function' && !mineflayer.bot.canDigBlock(block))
+    return false
+
   if (signal.aborted)
     return false
-  await mineflayer.bot.dig(block, true)
+  try {
+    await mineflayer.bot.dig(block, true)
+  }
+  catch (err) {
+    if (signal.aborted)
+      return false
+    throw err
+  }
   if (signal.aborted)
     return false
   log(mineflayer, `Broke ${block.name} at x:${x.toFixed(1)}, y:${y.toFixed(1)}, z:${z.toFixed(1)}.`)

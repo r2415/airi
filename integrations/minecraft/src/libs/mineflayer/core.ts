@@ -116,14 +116,14 @@ export class Mineflayer extends EventEmitter<EventHandlers> {
       }
       else {
         ;(['forward', 'back', 'left', 'right', 'jump', 'sprint', 'sneak'] as const).forEach((control) => {
-          this.bot.setControlState(control as any, false)
+          this.bot.setControlState(control, false)
         })
       }
     }
     catch { }
 
     this.logger.withFields({ reason }).log('Interrupted')
-    this.emit('interrupt')
+    this.emit('interrupt', reason)
   }
 
   public static async asyncBuild(options: MineflayerOptions) {

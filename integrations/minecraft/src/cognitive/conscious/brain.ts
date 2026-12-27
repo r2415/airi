@@ -6,7 +6,7 @@ import type { MinecraftContextService } from '../../airi/minecraft-context-servi
 import type { ConversationUpdateEvent } from '../../debug/types'
 import type { Action } from '../../libs/mineflayer/action'
 import type { TaskExecutor } from '../action/task-executor'
-import type { ActionInstruction } from '../action/types'
+import type { ActionExecutionResult, ActionInstruction } from '../action/types'
 import type { EventBus, TracedEvent } from '../event-bus'
 import type { PerceptionSignal } from '../perception/types/signals'
 import type { ReflexManager } from '../reflex/reflex-manager'
@@ -19,6 +19,7 @@ import type { CancellationToken } from './task-state'
 import { config } from '../../composables/config'
 import { DebugService } from '../../debug'
 import { ActionError } from '../../utils/errors'
+import { getRemainingCollectionCount, isActionExecutionResult, isCollectActionData, normalizeCancelReason } from '../action/types'
 import { buildConsciousContextView } from './context-view'
 import { createHistoryRuntime } from './history-query'
 import { JavaScriptPlanner } from './js-planner'
@@ -137,18 +138,20 @@ interface RuntimeInputEnvelope {
   }
 }
 
-type ActionQueueEntryState = 'pending' | 'executing' | 'succeeded' | 'failed' | 'cancelled'
+type ActionQueueEntryState = 'pending' | 'executing' | 'completed' | 'partial' | 'failed' | 'cancelled'
 
 interface ActionQueueEntryView {
   id: number
   tool: string
   params: Record<string, unknown>
   state: ActionQueueEntryState
+  reason?: string
+  data?: unknown
   enqueuedAt: number
   sourceTurnId: number
   startedAt?: number
   finishedAt?: number
-  result?: unknown
+  result?: ActionExecutionResult | unknown
   error?: string
 }
 
@@ -174,10 +177,12 @@ interface ControlActionQueueEntry {
   action: ActionInstruction
   sourceTurnId: number
   state: ActionQueueEntryState
+  reason?: string
+  data?: unknown
   enqueuedAt: number
   startedAt?: number
   finishedAt?: number
-  result?: unknown
+  result?: ActionExecutionResult | unknown
   error?: string
 }
 
@@ -245,6 +250,26 @@ const MAX_CONSECUTIVE_DECISION_FAILURES = 5
 const MAX_EVENT_QUEUE_LENGTH = 256
 const MAX_CONSECUTIVE_HIGH_PRIORITY_TURNS = 8
 const PAUSE_ABORT_ERROR_NAME = 'AbortError'
+
+const RESOURCE_PRODUCING_TOOLS = new Set([
+  'collectBlocks',
+  'mineBlockAt',
+  'craftRecipe',
+  'smeltItem',
+  'takeFromChest',
+  'clearFurnace',
+])
+
+const RESOURCE_DEPENDENT_TOOLS = new Set([
+  'craftRecipe',
+  'smeltItem',
+  'givePlayer',
+  'placeHere',
+  'putInChest',
+  'equip',
+  'consume',
+  'discard',
+])
 
 /**
  * Turn a cryptic sandbox runtime error into actionable guidance the LLM can act on next turn.
@@ -319,6 +344,7 @@ export class Brain {
   private activeControlAction: ControlActionQueueEntry | null = null
   private recentControlActions: ControlActionQueueEntry[] = []
   private readonly stopCancelledControlActionIds = new Set<number>()
+  private deferredControlFeedbacks: Array<{ bot: MineflayerWithAgents, event: BotEvent }> = []
   private actionQueueUpdatedAt = Date.now()
   private isActionWorkerRunning = false
   private completedControlActionsSinceLastFeedback = 0
@@ -330,8 +356,9 @@ export class Brain {
   private consecutiveDecisionFailures = 0
   private unsubscribeEventBus: (() => void) | null = null
   private unsubscribeReflexEngaged: (() => void) | null = null
-  private onActionCompleted: ((...args: any[]) => void) | null = null
-  private onActionFailed: ((...args: any[]) => void) | null = null
+  private onActionCompleted: ((payload: { action: ActionInstruction, result: unknown }) => void) | null = null
+  private onActionCancelled: ((payload: { action: ActionInstruction, result?: unknown }) => void) | null = null
+  private onActionFailed: ((payload: { action: ActionInstruction, error?: Error, result?: unknown }) => void) | null = null
 
   constructor(private readonly deps: BrainDeps) {
     this.debugService = DebugService.getInstance()
@@ -363,15 +390,18 @@ export class Brain {
 
     // Action telemetry logger
     this.onActionCompleted = async ({ action, result }: { action: ActionInstruction, result: unknown }) => {
-      this.deps.logger.log('INFO', `Brain: Action completed: ${action.tool}`)
+      const status = isActionExecutionResult(result) ? result.status : 'completed'
+      const reason = isActionExecutionResult(result) ? result.reason : 'ok'
+      const payloadData = isActionExecutionResult(result) ? result.data : result
+      this.deps.logger.log('INFO', `Brain: Action ${status}: ${action.tool}`)
       this.appendLlmLog({
         turnId: this.turnCounter,
         kind: 'feedback',
         eventType: 'feedback',
         sourceType: 'system',
         sourceId: 'executor',
-        tags: ['feedback', 'success', action.tool],
-        text: `Action completed: ${action.tool}`,
+        tags: ['feedback', status === 'partial' ? 'partial' : 'success', action.tool],
+        text: `Action ${status}: ${action.tool} (${reason})`,
         metadata: {
           params: action.params,
           result: stringifyForLog(result),
@@ -389,7 +419,14 @@ export class Brain {
       if (action.tool === 'chat' && action.params?.feedback === true) {
         this.enqueueEvent(bot, {
           type: 'feedback',
-          payload: { status: 'success', action, result },
+          payload: {
+            ...(isActionExecutionResult(result) && { actionId: result.actionId }),
+            status,
+            reason,
+            data: payloadData,
+            action,
+            result,
+          },
           source: { type: 'system', id: 'executor' },
           timestamp: Date.now(),
         }).catch(err => this.deps.logger.withError(err).error('Brain: Failed to process chat feedback'))
@@ -397,8 +434,30 @@ export class Brain {
     }
     this.deps.taskExecutor.on('action:completed', this.onActionCompleted)
 
-    this.onActionFailed = async ({ action, error }: { action: ActionInstruction, error: Error }) => {
-      this.deps.logger.withError(error).warn(`Brain: Action failed: ${action.tool}`)
+    this.onActionCancelled = ({ action, result }: { action: ActionInstruction, result?: unknown }) => {
+      const reason = isActionExecutionResult(result) ? result.reason : 'cancelled'
+      this.deps.logger.log('INFO', `Brain: Action cancelled: ${action.tool} (${reason})`)
+      this.appendLlmLog({
+        turnId: this.turnCounter,
+        kind: 'feedback',
+        eventType: 'feedback',
+        sourceType: 'system',
+        sourceId: 'executor',
+        tags: ['feedback', 'cancelled', action.tool],
+        text: `Action cancelled: ${action.tool} (${reason})`,
+        metadata: {
+          params: action.params,
+          reason,
+          result: stringifyForLog(result),
+        },
+      })
+    }
+    this.deps.taskExecutor.on('action:cancelled', this.onActionCancelled)
+
+    this.onActionFailed = async ({ action, error, result }: { action: ActionInstruction, error?: Error, result?: unknown }) => {
+      const reason = isActionExecutionResult(result) ? result.reason : 'error'
+      const errorText = error?.message ?? (isActionExecutionResult(result) ? result.message : undefined) ?? String(error ?? reason)
+      this.deps.logger.withError(error).warn(`Brain: Action failed: ${action.tool} (${reason})`)
       this.appendLlmLog({
         turnId: this.turnCounter,
         kind: 'feedback',
@@ -406,9 +465,10 @@ export class Brain {
         sourceType: 'system',
         sourceId: 'executor',
         tags: ['feedback', 'error', action.tool],
-        text: `Action failed: ${action.tool}: ${error?.message || String(error)}`,
+        text: `Action failed: ${action.tool} (${reason}): ${errorText}`,
         metadata: {
           params: action.params,
+          reason,
         },
       })
     }
@@ -416,7 +476,11 @@ export class Brain {
 
     this.unsubscribeReflexEngaged = this.deps.reflexManager.onReflexEngagedChange?.((engaged, reason = 'normal') => {
       if (!engaged && reason === 'normal') {
+        this.flushDeferredControlFeedbacks()
         this.maybeStartControlActionWorker()
+      }
+      else if (!engaged) {
+        this.deferredControlFeedbacks = []
       }
     }) ?? null
 
@@ -439,13 +503,18 @@ export class Brain {
       this.deps.taskExecutor.off('action:completed', this.onActionCompleted)
       this.onActionCompleted = null
     }
+    if (this.onActionCancelled) {
+      this.deps.taskExecutor.off('action:cancelled', this.onActionCancelled)
+      this.onActionCancelled = null
+    }
     if (this.onActionFailed) {
       this.deps.taskExecutor.off('action:failed', this.onActionFailed)
       this.onActionFailed = null
     }
     this.cancelInFlightLlm('Brain destroyed')
-    this.currentCancellationToken?.cancel()
-    this.clearPendingControlActions('cancelled')
+    this.currentCancellationToken?.cancel('brain_destroyed')
+    this.deferredControlFeedbacks = []
+    this.clearPendingControlActions('cancelled', 'brain_destroyed')
     this.activeControlAction = null
     this.stopCancelledControlActionIds.clear()
     this.touchActionQueue()
@@ -640,7 +709,7 @@ export class Brain {
           const actionDef = actionDefs.get(action.tool)
           if (actionDef?.followControl === 'detach')
             this.deps.reflexManager.clearFollowTarget()
-          return this.deps.taskExecutor.executeActionWithResult(action)
+          return this.executeImmediateAction(action)
         },
       )
 
@@ -1096,12 +1165,35 @@ export class Brain {
     return JSON.parse(JSON.stringify(params)) as Record<string, unknown>
   }
 
+  private async executeImmediateAction(action: ActionInstruction): Promise<unknown> {
+    const outcome = await this.deps.taskExecutor.executeActionWithResult(action)
+    if (isActionExecutionResult(outcome)) {
+      if (outcome.status === 'failed' || outcome.status === 'cancelled')
+        throw new Error(outcome.message ?? outcome.reason)
+      return outcome.data
+    }
+    return outcome
+  }
+
+  private flushDeferredControlFeedbacks(): void {
+    if (this.deferredControlFeedbacks.length === 0 || this.isBotDisconnected())
+      return
+    const queued = this.deferredControlFeedbacks.splice(0, this.deferredControlFeedbacks.length)
+    for (const item of queued) {
+      void this.enqueueEvent(item.bot, item.event).catch(err =>
+        this.deps.logger.withError(err).error('Brain: Failed to flush deferred control action feedback'),
+      )
+    }
+  }
+
   private toActionQueueEntryView(entry: ControlActionQueueEntry): ActionQueueEntryView {
     return {
       id: entry.id,
       tool: entry.action.tool,
       params: this.cloneActionParams(entry.action.params),
       state: entry.state,
+      ...(entry.reason !== undefined && { reason: entry.reason }),
+      ...(entry.data !== undefined && { data: entry.data }),
       enqueuedAt: entry.enqueuedAt,
       sourceTurnId: entry.sourceTurnId,
       startedAt: entry.startedAt,
@@ -1162,20 +1254,50 @@ export class Brain {
     return actionDef.execution === 'async'
   }
 
-  private clearPendingControlActions(state: Extract<ActionQueueEntryState, 'cancelled' | 'failed'>): number {
+  private isPendingActionDependentOnIncomplete(
+    preceding: ControlActionQueueEntry,
+    pending: ControlActionQueueEntry,
+  ): boolean {
+    if (RESOURCE_PRODUCING_TOOLS.has(preceding.action.tool) && RESOURCE_DEPENDENT_TOOLS.has(pending.action.tool))
+      return true
+    return pending.sourceTurnId === preceding.sourceTurnId
+  }
+
+  private clearPendingControlActionsMatching(
+    predicate: (entry: ControlActionQueueEntry) => boolean,
+    state: Extract<ActionQueueEntryState, 'cancelled' | 'failed'>,
+    reason: string,
+  ): number {
     if (this.pendingControlActions.length === 0)
       return 0
 
     const clearedAt = Date.now()
-    const cleared = this.pendingControlActions.splice(0, this.pendingControlActions.length)
-    for (const entry of cleared) {
-      entry.state = state
-      entry.finishedAt = clearedAt
-      entry.error = state === 'failed' ? entry.error : entry.error ?? 'Cleared from action queue'
-      this.pushRecentControlAction(entry)
+    const kept: ControlActionQueueEntry[] = []
+    let clearedCount = 0
+
+    for (const entry of this.pendingControlActions) {
+      if (predicate(entry)) {
+        entry.state = state
+        entry.reason = entry.reason ?? reason
+        entry.finishedAt = clearedAt
+        entry.error = state === 'failed' ? entry.error : entry.error ?? 'Cleared from action queue'
+        this.pushRecentControlAction(entry)
+        clearedCount++
+      }
+      else {
+        kept.push(entry)
+      }
     }
-    this.touchActionQueue()
-    return cleared.length
+
+    if (clearedCount > 0) {
+      this.pendingControlActions = kept
+      this.touchActionQueue()
+    }
+    return clearedCount
+  }
+
+  private clearPendingControlActions(state: Extract<ActionQueueEntryState, 'cancelled' | 'failed'>, reason = 'cleared'): number {
+    return this.clearPendingControlActionsMatching(() => true, state, reason)
   }
 
   private async enqueueControlAction(
@@ -1294,11 +1416,29 @@ export class Brain {
         this.currentCancellationToken = cancellationToken
 
         try {
-          const result = await this.deps.taskExecutor.executeActionWithResult(entry.action, cancellationToken)
-          const cancelledByStop = cancellationToken.isCancelled || this.stopCancelledControlActionIds.has(entry.id)
-          if (cancelledByStop) {
+          const rawOutcome = await this.deps.taskExecutor.executeActionWithResult(entry.action, cancellationToken, { actionId: entry.id })
+          const outcome: ActionExecutionResult = isActionExecutionResult(rawOutcome)
+            ? rawOutcome
+            : {
+                actionId: entry.id,
+                status: 'completed',
+                reason: 'ok',
+                data: rawOutcome,
+              }
+
+          const wasStoppedByUser = this.stopCancelledControlActionIds.has(entry.id)
+          const isCancelled = outcome.status === 'cancelled' || cancellationToken.isCancelled || wasStoppedByUser
+          if (isCancelled) {
+            const cancelReason = wasStoppedByUser
+              ? 'user_stop'
+              : (outcome.reason && outcome.reason !== 'cancelled' && outcome.reason !== 'ok')
+                  ? outcome.reason
+                  : normalizeCancelReason(cancellationToken.reason)
             entry.state = 'cancelled'
-            entry.error = 'Cancelled by stop action'
+            entry.reason = cancelReason
+            entry.data = outcome.data
+            entry.result = outcome
+            entry.error = outcome.message ?? (wasStoppedByUser ? 'Cancelled by stop action' : cancelReason)
             entry.finishedAt = Date.now()
             this.pushRecentControlAction(entry)
 
@@ -1309,21 +1449,165 @@ export class Brain {
               sourceType: 'system',
               sourceId: 'brain:action_queue',
               tags: ['scheduler', 'action_queue', 'cancelled', entry.action.tool],
-              text: `Control action #${entry.id} cancelled: ${entry.action.tool}`,
+              text: `Control action #${entry.id} cancelled (${cancelReason}): ${entry.action.tool}`,
               metadata: {
                 actionId: entry.id,
-                reason: 'stop',
+                reason: cancelReason,
+                data: outcome.data,
               },
             })
 
             this.stopCancelledControlActionIds.delete(entry.id)
             this.activeControlAction = null
             this.touchActionQueue()
+
+            if (wasStoppedByUser)
+              break
+
+            const clearedPendingCount = this.clearPendingControlActionsMatching(
+              pending => this.isPendingActionDependentOnIncomplete(entry, pending),
+              'cancelled',
+              'preceding_action_cancelled',
+            )
+            this.completedControlActionsSinceLastFeedback = 0
+            const feedbackEvent: BotEvent = {
+              type: 'feedback',
+              payload: {
+                actionId: entry.id,
+                status: 'cancelled',
+                reason: cancelReason,
+                message: outcome.message,
+                data: outcome.data,
+                action: entry.action,
+                result: outcome,
+                summary: {
+                  actionId: entry.id,
+                  clearedPendingCount,
+                },
+              },
+              source: { type: 'system', id: 'executor' },
+              timestamp: Date.now(),
+            }
+            if (this.isReflexEngaged()) {
+              this.deferredControlFeedbacks.push({ bot, event: feedbackEvent })
+            }
+            else if (!this.isBotDisconnected()) {
+              await this.enqueueEvent(bot, feedbackEvent)
+            }
+            break
+          }
+
+          if (outcome.status === 'partial') {
+            entry.state = 'partial'
+            entry.reason = outcome.reason
+            entry.data = outcome.data
+            entry.result = outcome
+            entry.finishedAt = Date.now()
+            this.pushRecentControlAction(entry)
+
+            const clearedPendingCount = this.clearPendingControlActionsMatching(
+              pending => this.isPendingActionDependentOnIncomplete(entry, pending),
+              'cancelled',
+              'preceding_action_partial',
+            )
+            this.completedControlActionsSinceLastFeedback = 0
+            this.activeControlAction = null
+            this.touchActionQueue()
+
+            this.appendLlmLog({
+              turnId: entry.sourceTurnId,
+              kind: 'scheduler',
+              eventType: 'feedback',
+              sourceType: 'system',
+              sourceId: 'brain:action_queue',
+              tags: ['scheduler', 'action_queue', 'partial', entry.action.tool],
+              text: `Control action #${entry.id} partial (${outcome.reason}): ${entry.action.tool}`,
+              metadata: {
+                actionId: entry.id,
+                reason: outcome.reason,
+                data: outcome.data,
+                clearedPendingCount,
+              },
+            })
+
+            await this.enqueueEvent(bot, {
+              type: 'feedback',
+              payload: {
+                actionId: entry.id,
+                status: 'partial',
+                reason: outcome.reason,
+                message: outcome.message,
+                data: outcome.data,
+                action: entry.action,
+                result: outcome,
+                summary: {
+                  actionId: entry.id,
+                  clearedPendingCount,
+                },
+              },
+              source: { type: 'system', id: 'executor' },
+              timestamp: Date.now(),
+            })
             continue
           }
 
-          entry.state = 'succeeded'
-          entry.result = result
+          if (outcome.status === 'failed') {
+            const errorMessage = outcome.message ?? outcome.reason
+            entry.state = 'failed'
+            entry.reason = outcome.reason
+            entry.data = outcome.data
+            entry.result = outcome
+            entry.error = errorMessage
+            entry.finishedAt = Date.now()
+            this.pushRecentControlAction(entry)
+
+            const clearedPendingCount = this.clearPendingControlActions('cancelled', 'preceding_action_failed')
+            this.completedControlActionsSinceLastFeedback = 0
+            this.activeControlAction = null
+            this.touchActionQueue()
+
+            this.appendLlmLog({
+              turnId: entry.sourceTurnId,
+              kind: 'scheduler',
+              eventType: 'feedback',
+              sourceType: 'system',
+              sourceId: 'brain:action_queue',
+              tags: ['scheduler', 'action_queue', 'failure', entry.action.tool],
+              text: `Control action #${entry.id} failed (${outcome.reason}): ${entry.action.tool}`,
+              metadata: {
+                actionId: entry.id,
+                reason: outcome.reason,
+                data: outcome.data,
+                clearedPendingCount,
+                error: errorMessage,
+              },
+            })
+
+            await this.enqueueEvent(bot, {
+              type: 'feedback',
+              payload: {
+                actionId: entry.id,
+                status: 'failed',
+                reason: outcome.reason,
+                error: errorMessage,
+                data: outcome.data,
+                action: entry.action,
+                result: outcome,
+                summary: {
+                  failedActionId: entry.id,
+                  clearedPendingCount,
+                },
+              },
+              source: { type: 'system', id: 'executor' },
+              timestamp: Date.now(),
+            })
+            break
+          }
+
+          entry.state = 'completed'
+          entry.reason = outcome.reason
+          entry.data = outcome.data
+          entry.result = outcome
           entry.finishedAt = Date.now()
           this.pushRecentControlAction(entry)
           this.completedControlActionsSinceLastFeedback++
@@ -1335,7 +1619,7 @@ export class Brain {
             sourceType: 'system',
             sourceId: 'brain:action_queue',
             tags: ['scheduler', 'action_queue', 'success', entry.action.tool],
-            text: `Control action #${entry.id} succeeded: ${entry.action.tool}`,
+            text: `Control action #${entry.id} completed: ${entry.action.tool}`,
           })
 
           this.activeControlAction = null
@@ -1347,9 +1631,13 @@ export class Brain {
             await this.enqueueEvent(bot, {
               type: 'feedback',
               payload: {
-                status: 'success',
+                actionId: entry.id,
+                status: 'completed',
+                reason: outcome.reason,
+                message: outcome.message,
+                data: outcome.data,
                 action: entry.action,
-                result: entry.result,
+                result: outcome,
                 summary: {
                   queueDrained: true,
                   completedCount,
@@ -1362,13 +1650,21 @@ export class Brain {
         }
         catch (err) {
           const interrupted = err instanceof ActionError && err.code === 'INTERRUPTED'
-          const cancelledByStop = cancellationToken.isCancelled
-            || interrupted
-            || this.stopCancelledControlActionIds.has(entry.id)
+          const wasStoppedByUser = this.stopCancelledControlActionIds.has(entry.id)
+          const cancelled = cancellationToken.isCancelled || interrupted || wasStoppedByUser
 
-          if (cancelledByStop) {
+          if (cancelled) {
+            const rawErrorReason = err instanceof ActionError && typeof err.context?.reason === 'string'
+              ? err.context.reason
+              : undefined
+            const cancelReason = wasStoppedByUser
+              ? 'user_stop'
+              : normalizeCancelReason(rawErrorReason ?? cancellationToken.reason)
+            const errorData = err instanceof ActionError ? err.context?.data : undefined
             entry.state = 'cancelled'
-            entry.error = 'Cancelled by stop action'
+            entry.reason = cancelReason
+            entry.data = errorData
+            entry.error = wasStoppedByUser ? 'Cancelled by stop action' : toErrorMessage(err)
             entry.finishedAt = Date.now()
             this.pushRecentControlAction(entry)
 
@@ -1379,26 +1675,62 @@ export class Brain {
               sourceType: 'system',
               sourceId: 'brain:action_queue',
               tags: ['scheduler', 'action_queue', 'cancelled', entry.action.tool],
-              text: `Control action #${entry.id} cancelled: ${entry.action.tool}`,
+              text: `Control action #${entry.id} cancelled (${cancelReason}): ${entry.action.tool}`,
               metadata: {
                 actionId: entry.id,
-                reason: interrupted ? 'interrupted' : 'stop',
+                reason: cancelReason,
               },
             })
 
             this.stopCancelledControlActionIds.delete(entry.id)
             this.activeControlAction = null
             this.touchActionQueue()
-            continue
+
+            if (!wasStoppedByUser) {
+              const clearedPendingCount = this.clearPendingControlActionsMatching(
+                pending => this.isPendingActionDependentOnIncomplete(entry, pending),
+                'cancelled',
+                'preceding_action_cancelled',
+              )
+              this.completedControlActionsSinceLastFeedback = 0
+              const feedbackEvent: BotEvent = {
+                type: 'feedback',
+                payload: {
+                  actionId: entry.id,
+                  status: 'cancelled',
+                  reason: cancelReason,
+                  message: toErrorMessage(err),
+                  data: errorData,
+                  action: entry.action,
+                  summary: {
+                    actionId: entry.id,
+                    clearedPendingCount,
+                  },
+                },
+                source: { type: 'system', id: 'executor' },
+                timestamp: Date.now(),
+              }
+              if (this.isReflexEngaged()) {
+                this.deferredControlFeedbacks.push({ bot, event: feedbackEvent })
+              }
+              else if (!this.isBotDisconnected()) {
+                await this.enqueueEvent(bot, feedbackEvent)
+              }
+            }
+            break
           }
 
           const errorMessage = toErrorMessage(err)
+          const failureReason = err instanceof ActionError ? err.code.toLowerCase() : 'error'
+          const failureData = err instanceof ActionError ? err.context : undefined
           entry.state = 'failed'
+          entry.reason = failureReason
+          entry.data = failureData
           entry.error = errorMessage
           entry.finishedAt = Date.now()
           this.pushRecentControlAction(entry)
 
-          const clearedCount = this.clearPendingControlActions('cancelled')
+          const clearedCount = this.clearPendingControlActions('cancelled', 'preceding_action_failed')
           this.completedControlActionsSinceLastFeedback = 0
           this.activeControlAction = null
           this.touchActionQueue()
@@ -1410,9 +1742,10 @@ export class Brain {
             sourceType: 'system',
             sourceId: 'brain:action_queue',
             tags: ['scheduler', 'action_queue', 'failure', entry.action.tool],
-            text: `Control action #${entry.id} failed: ${entry.action.tool}`,
+            text: `Control action #${entry.id} failed (${failureReason}): ${entry.action.tool}`,
             metadata: {
               actionId: entry.id,
+              reason: failureReason,
               clearedPendingCount: clearedCount,
               error: errorMessage,
             },
@@ -1421,9 +1754,12 @@ export class Brain {
           await this.enqueueEvent(bot, {
             type: 'feedback',
             payload: {
-              status: 'failure',
-              action: entry.action,
+              actionId: entry.id,
+              status: 'failed',
+              reason: failureReason,
               error: errorMessage,
+              data: failureData,
+              action: entry.action,
               summary: {
                 failedActionId: entry.id,
                 clearedPendingCount: clearedCount,
@@ -1448,16 +1784,17 @@ export class Brain {
   }
 
   private async executeStopAction(bot: MineflayerWithAgents, sourceTurnId: number): Promise<unknown> {
-    const clearedCount = this.clearPendingControlActions('cancelled')
+    this.deferredControlFeedbacks = []
+    const clearedCount = this.clearPendingControlActions('cancelled', 'user_stop')
     const cancelledActiveActionId = this.activeControlAction?.id
     if (cancelledActiveActionId)
       this.stopCancelledControlActionIds.add(cancelledActiveActionId)
 
-    this.currentCancellationToken?.cancel()
+    this.currentCancellationToken?.cancel('user_stop')
     this.deps.reflexManager.clearFollowTarget()
 
     try {
-      bot.interrupt('stop requested by brain')
+      bot.interrupt('user_stop')
     }
     catch (err) {
       this.deps.logger.withError(err as Error).warn('Brain: Failed to interrupt mineflayer during stop')
@@ -1482,7 +1819,8 @@ export class Brain {
     void this.enqueueEvent(bot, {
       type: 'feedback',
       payload: {
-        status: 'success',
+        status: 'completed',
+        reason: 'user_stop',
         action: { tool: 'stop', params: {} },
         result,
         summary: {
@@ -2146,7 +2484,7 @@ export class Brain {
           if (actionDef?.followControl === 'detach')
             this.deps.reflexManager.clearFollowTarget()
 
-          return this.deps.taskExecutor.executeActionWithResult(action)
+          return this.executeImmediateAction(action)
         },
       )
       this.consecutiveDecisionFailures = 0
@@ -2289,14 +2627,40 @@ export class Brain {
       }
     }
     else if (event.type === 'feedback') {
-      const p = event.payload as any
-      const tool = p.action?.tool || 'unknown'
-      if (p.status === 'success') {
-        const resultText = typeof p.result === 'string' ? p.result : JSON.stringify(p.result)
-        parts.push(`[FEEDBACK] ${tool}: Success. ${truncateForPrompt(resultText, 200)}`)
+      const p = event.payload as Record<string, unknown>
+      const actionObj = (p.action && typeof p.action === 'object') ? p.action as { tool?: unknown } : undefined
+      const tool = typeof actionObj?.tool === 'string' ? actionObj.tool : 'unknown'
+      const label = p.actionId !== undefined ? `${tool}#${String(p.actionId)}` : tool
+      const status = typeof p.status === 'string' ? p.status : 'failed'
+      const reason = typeof p.reason === 'string' ? p.reason : undefined
+      const rawData = isActionExecutionResult(p.result) ? (p.data ?? p.result.data) : p.data
+      const collectDetail = isCollectActionData(rawData)
+        ? (rawData.unit === 'blocks'
+            ? `blocks=${rawData.collectedBlocks}/${rawData.requested} ${rawData.target} (remaining=${getRemainingCollectionCount(rawData)} blocks, broken=${rawData.broken}, acquired=${rawData.acquired}, items=${JSON.stringify(rawData.acquiredByItem)})`
+            : `acquired=${rawData.acquired}/${rawData.requested} ${rawData.target} (remaining=${getRemainingCollectionCount(rawData)} items, broken=${rawData.broken}, items=${JSON.stringify(rawData.acquiredByItem)})`)
+        : undefined
+
+      if (status === 'completed' || status === 'success') {
+        const detail = collectDetail ?? (typeof p.result === 'string' ? p.result : JSON.stringify(rawData ?? p.result))
+        parts.push(`[FEEDBACK] ${label}: Success. ${truncateForPrompt(detail, 220)}`)
+      }
+      else if (status === 'partial') {
+        const messageText = typeof p.message === 'string' ? p.message : undefined
+        const detail = collectDetail ?? messageText ?? JSON.stringify(rawData ?? p.result)
+        parts.push(`[FEEDBACK] ${label}: Partial (${reason ?? 'incomplete'}). ${truncateForPrompt(detail, 220)}`)
+      }
+      else if (status === 'cancelled') {
+        const messageText = typeof p.message === 'string' ? p.message : undefined
+        const detail = collectDetail ?? messageText ?? ''
+        const suffix = detail ? ` ${truncateForPrompt(detail, 220)}` : ''
+        parts.push(`[FEEDBACK] ${label}: Cancelled (${reason ?? 'cancelled'}).${suffix}`)
       }
       else {
-        parts.push(`[FEEDBACK] ${tool}: Failed. ${p.error}`)
+        const errorText = typeof p.error === 'string' ? p.error : undefined
+        const messageText = typeof p.message === 'string' ? p.message : undefined
+        const detail = collectDetail ?? errorText ?? messageText ?? reason ?? 'error'
+        const reasonTag = reason ? ` (${reason})` : ''
+        parts.push(`[FEEDBACK] ${label}: Failed${reasonTag}. ${truncateForPrompt(String(detail), 220)}`)
       }
     }
     else {

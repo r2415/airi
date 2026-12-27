@@ -6,7 +6,7 @@ export interface Context {
 }
 
 export interface EventHandlers {
-  'interrupt': () => void
+  'interrupt': (reason?: string) => void
   'command': (ctx: Context) => void | Promise<void>
   'time:sunrise': (ctx: Context) => void
   'time:noon': (ctx: Context) => void

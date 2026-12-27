@@ -1,5 +1,6 @@
 import type { Bot } from 'mineflayer'
 import type { Entity } from 'prismarine-entity'
+import type { Item as PrismarineItem } from 'prismarine-item'
 
 import type { Mineflayer } from '../libs/mineflayer'
 
@@ -17,24 +18,39 @@ import { giveToPlayer } from './inventory'
 const registry = minecraftData('1.21.4')
 const Item = prismarineItem('1.21.4')
 
-function entity(id: number, username?: string): Entity {
-  const fields: Partial<Entity> = { id, username, position: new Vec3(0, 64, 0) }
+function entity(id: number, username?: string, droppedItem?: PrismarineItem): Entity {
+  const fields: Partial<Entity> = {
+    id,
+    username,
+    position: new Vec3(0, 64, 0),
+    ...(droppedItem && {
+      name: 'item',
+      getDroppedItem: () => droppedItem,
+    }),
+  }
   return fields as Entity
 }
 
-function fixture() {
+function fixture(options?: {
+  inventoryItems?: PrismarineItem[]
+  existingEntities?: Record<string, Entity>
+}) {
   const recipient = entity(1, 'Alex')
   const bystander = entity(2, 'Bob')
-  const drop = entity(3)
-  const unrelatedDrop = entity(4)
-  const secondUnrelatedDrop = entity(5)
   const bread = new Item(registry.itemsByName.bread.id, 1)
+  const dirt = new Item(registry.itemsByName.dirt.id, 1)
+  const drop = entity(3, undefined, bread)
+  const unrelatedDrop = entity(4, undefined, dirt)
+  const secondUnrelatedDrop = entity(5, undefined, dirt)
+  const inventoryItems = options?.inventoryItems ? [...options.inventoryItems] : [bread]
   const toss = vi.fn<Bot['toss']>().mockResolvedValue()
   const chat = vi.fn<Bot['chat']>()
-  const inventory: Partial<Bot['inventory']> = { items: () => [bread] }
+  const inventory: Partial<Bot['inventory']> = { items: () => [...inventoryItems] }
   const player: Partial<Bot['players'][string]> = { entity: recipient }
   const events = new EventEmitter()
   const fields: Partial<Bot> = {
+    registry: registry as Bot['registry'],
+    entities: options?.existingEntities ?? { 1: recipient, 2: bystander },
     players: { Alex: player as Bot['players'][string] },
     inventory: inventory as Bot['inventory'],
     lookAt: vi.fn<Bot['lookAt']>().mockResolvedValue(),
@@ -60,10 +76,11 @@ function fixture() {
   // No live bot or server is needed to exercise gift collection.
   const mineflayer = Object.assign(new EventEmitter3(), { bot, allowCheats: true }) as Mineflayer
 
-  return { mineflayer, bot, recipient, bystander, drop, unrelatedDrop, secondUnrelatedDrop, bread, toss, chat }
+  return { mineflayer, bot, recipient, bystander, drop, unrelatedDrop, secondUnrelatedDrop, bread, dirt, toss, chat, inventoryItems }
 }
 
 function expectCleanedUp(mineflayer: Mineflayer) {
+  expect(mineflayer.bot.listenerCount('itemDrop')).toBe(0)
   expect(mineflayer.bot.listenerCount('playerCollect')).toBe(0)
   expect(mineflayer.listenerCount('interrupt')).toBe(0)
   expect(vi.getTimerCount()).toBe(0)
@@ -82,6 +99,7 @@ describe('giveToPlayer collection', () => {
     const assertion = expect(result).resolves.toBeUndefined()
     await vi.advanceTimersByTimeAsync(0)
 
+    bot.emit('itemDrop', drop)
     bot.emit('playerCollect', bystander, unrelatedDrop)
     bot.emit('playerCollect', recipient, drop)
     await Promise.all([assertion, vi.advanceTimersByTimeAsync(3000)])
@@ -90,20 +108,147 @@ describe('giveToPlayer collection', () => {
     expectCleanedUp(mineflayer)
   })
 
-  it('resolves and removes listeners when the recipient collects first', async () => {
+  it('resolves and removes listeners when the recipient collects the tossed item', async () => {
     const { mineflayer, bot, recipient, drop } = fixture()
     const result = giveToPlayer(mineflayer, 'bread', 'Alex', 1)
     await vi.advanceTimersByTimeAsync(0)
 
+    bot.emit('itemDrop', drop)
     bot.emit('playerCollect', recipient, drop)
     await expect(result).resolves.toBeUndefined()
     expectCleanedUp(mineflayer)
   })
 
-  it('times out after repeated unrelated collections without extending the deadline', async () => {
-    const { mineflayer, bot, bystander, unrelatedDrop, secondUnrelatedDrop } = fixture()
+  it('returns DELIVERY_UNCONFIRMED when the recipient only collects a different item', async () => {
+    const { mineflayer, bot, recipient, unrelatedDrop, bread, toss } = fixture()
     const result = giveToPlayer(mineflayer, 'bread', 'Alex', 1)
-    const assertion = expect(result).rejects.toMatchObject({ code: 'INTERRUPTED', message: expect.stringContaining('never received') })
+    const assertion = expect(result).rejects.toMatchObject({
+      code: 'DELIVERY_UNCONFIRMED',
+      context: expect.objectContaining({
+        received: 0,
+        receiptConfirmed: false,
+        retryToss: false,
+      }),
+    })
+    await vi.advanceTimersByTimeAsync(0)
+
+    bot.emit('itemDrop', unrelatedDrop)
+    bot.emit('playerCollect', recipient, unrelatedDrop)
+    await vi.advanceTimersByTimeAsync(3000)
+
+    await assertion
+    expect(toss).toHaveBeenCalledExactlyOnceWith(bread.type, null, 1)
+    expectCleanedUp(mineflayer)
+  })
+
+  it('requires collecting the requested quantity across tossed stacks', async () => {
+    const firstBread = new Item(registry.itemsByName.bread.id, 1)
+    const secondBread = new Item(registry.itemsByName.bread.id, 1)
+    const firstDrop = entity(10, undefined, firstBread)
+    const secondDrop = entity(11, undefined, secondBread)
+    const { mineflayer, bot, recipient, inventoryItems, toss } = fixture({
+      inventoryItems: [firstBread, secondBread],
+    })
+    toss.mockImplementation(async () => {
+      inventoryItems.shift()
+    })
+
+    const partialAttempt = giveToPlayer(mineflayer, 'bread', 'Alex', 2)
+    const partialAssertion = expect(partialAttempt).rejects.toMatchObject({
+      code: 'DELIVERY_UNCONFIRMED',
+      context: expect.objectContaining({
+        tossed: 2,
+        received: 1,
+        receiptConfirmed: false,
+        retryToss: false,
+      }),
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    bot.emit('itemDrop', firstDrop)
+    bot.emit('itemDrop', secondDrop)
+    bot.emit('playerCollect', recipient, firstDrop)
+    await vi.advanceTimersByTimeAsync(3000)
+    await partialAssertion
+    expect(toss).toHaveBeenCalledTimes(2)
+    expectCleanedUp(mineflayer)
+
+    const thirdBread = new Item(registry.itemsByName.bread.id, 1)
+    const fourthBread = new Item(registry.itemsByName.bread.id, 1)
+    const thirdDrop = entity(12, undefined, thirdBread)
+    const fourthDrop = entity(13, undefined, fourthBread)
+    inventoryItems.push(thirdBread, fourthBread)
+
+    const fullAttempt = giveToPlayer(mineflayer, 'bread', 'Alex', 2)
+    await vi.advanceTimersByTimeAsync(0)
+    bot.emit('itemDrop', thirdDrop)
+    bot.emit('itemDrop', fourthDrop)
+    bot.emit('playerCollect', recipient, thirdDrop)
+    bot.emit('playerCollect', recipient, fourthDrop)
+    await expect(fullAttempt).resolves.toBeUndefined()
+    expect(toss).toHaveBeenCalledTimes(4)
+    expectCleanedUp(mineflayer)
+  })
+
+  it('ignores pre-existing ground drops of the same item type', async () => {
+    const existingBread = new Item(registry.itemsByName.bread.id, 1)
+    const existingDrop = entity(99, undefined, existingBread)
+    const { mineflayer, bot, recipient, toss } = fixture({
+      existingEntities: { 99: existingDrop },
+    })
+
+    const result = giveToPlayer(mineflayer, 'bread', 'Alex', 1)
+    const assertion = expect(result).rejects.toMatchObject({
+      code: 'DELIVERY_UNCONFIRMED',
+      context: expect.objectContaining({
+        received: 0,
+        receiptConfirmed: false,
+        retryToss: false,
+      }),
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    bot.emit('playerCollect', recipient, existingDrop)
+    await vi.advanceTimersByTimeAsync(3000)
+
+    await assertion
+    expect(toss).toHaveBeenCalledTimes(1)
+    expectCleanedUp(mineflayer)
+  })
+
+  it('stops tossing subsequent stacks when cancelled during the first toss', async () => {
+    const stack1 = new Item(registry.itemsByName.bread.id, 1)
+    const stack2 = new Item(registry.itemsByName.bread.id, 1)
+    const abortController = new AbortController()
+    const { mineflayer, inventoryItems, toss } = fixture({
+      inventoryItems: [stack1, stack2],
+    })
+
+    toss.mockImplementation(async () => {
+      inventoryItems.shift()
+      abortController.abort('user_stop')
+    })
+
+    const result = giveToPlayer(mineflayer, 'bread', 'Alex', 2, { signal: abortController.signal })
+    await expect(result).rejects.toMatchObject({
+      code: 'INTERRUPTED',
+      context: expect.objectContaining({
+        reason: 'user_stop',
+      }),
+    })
+    expect(toss).toHaveBeenCalledTimes(1)
+    expectCleanedUp(mineflayer)
+  })
+
+  it('times out as DELIVERY_UNCONFIRMED without re-tossing after repeated unrelated collections', async () => {
+    const { mineflayer, bot, bystander, unrelatedDrop, secondUnrelatedDrop, bread, toss } = fixture()
+    const result = giveToPlayer(mineflayer, 'bread', 'Alex', 1)
+    const assertion = expect(result).rejects.toMatchObject({
+      code: 'DELIVERY_UNCONFIRMED',
+      message: expect.stringContaining('not confirmed'),
+      context: expect.objectContaining({
+        receiptConfirmed: false,
+        retryToss: false,
+      }),
+    })
     await vi.advanceTimersByTimeAsync(0)
 
     bot.emit('playerCollect', bystander, unrelatedDrop)
@@ -112,6 +257,66 @@ describe('giveToPlayer collection', () => {
     await vi.advanceTimersByTimeAsync(1)
 
     await assertion
+    expect(toss).toHaveBeenCalledExactlyOnceWith(bread.type, null, 1)
+    expectCleanedUp(mineflayer)
+  })
+
+  it('cancels on external AbortSignal without waiting for collection timeout', async () => {
+    const { mineflayer, bot, recipient, drop } = fixture()
+    const abortController = new AbortController()
+    const result = giveToPlayer(mineflayer, 'bread', 'Alex', 1, { signal: abortController.signal })
+    const assertion = expect(result).rejects.toMatchObject({
+      code: 'INTERRUPTED',
+      message: expect.stringContaining('cancelled'),
+      context: expect.objectContaining({
+        reason: 'user_stop',
+      }),
+    })
+    await vi.advanceTimersByTimeAsync(0)
+
+    abortController.abort('user_stop')
+    bot.emit('playerCollect', recipient, drop)
+
+    await assertion
+    expectCleanedUp(mineflayer)
+  })
+
+  it('throws NAVIGATION_FAILED when movement stops without explicit cancellation', async () => {
+    const { mineflayer, bot, toss } = fixture()
+    mineflayer.allowCheats = false
+    const events = new EventEmitter()
+    const navigation = {
+      goal: null as unknown,
+      isMining: vi.fn(() => false),
+      isBuilding: vi.fn(() => false),
+      setMovements: vi.fn(),
+      setGoal: vi.fn((next: unknown) => {
+        navigation.goal = next
+        events.emit('goal_updated', next, false)
+      }),
+    }
+    Object.assign(bot, {
+      registry,
+      entity: { position: new Vec3(0, 64, 0) },
+      pathfinder: navigation,
+      on: events.on.bind(events),
+      once: events.once.bind(events),
+      removeListener: events.removeListener.bind(events),
+      emit: events.emit.bind(events),
+      listenerCount: events.listenerCount.bind(events),
+    })
+
+    const caught = giveToPlayer(mineflayer, 'bread', 'Alex', 1).catch(err => err)
+    await vi.advanceTimersByTimeAsync(0)
+    navigation.setGoal(null)
+    await vi.advanceTimersByTimeAsync(1)
+
+    const error = await caught
+    expect(error).toMatchObject({
+      code: 'NAVIGATION_FAILED',
+      context: expect.objectContaining({ reason: 'interrupted' }),
+    })
+    expect(toss).not.toHaveBeenCalled()
     expectCleanedUp(mineflayer)
   })
 

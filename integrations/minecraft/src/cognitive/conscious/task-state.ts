@@ -3,9 +3,10 @@ import type { Plan } from '../../libs/mineflayer/base-agent'
 export type TaskStatus = 'idle' | 'planning' | 'executing' | 'responding' | 'cancelling'
 
 export interface CancellationToken {
-  isCancelled: boolean
-  cancel: () => void
-  onCancelled: (callback: () => void) => void
+  readonly isCancelled: boolean
+  readonly reason?: string
+  cancel: (reason?: string) => void
+  onCancelled: (callback: (reason?: string) => void) => void
 }
 
 export interface TaskContext {
@@ -20,17 +21,28 @@ export interface TaskContext {
 
 export function createCancellationToken(): CancellationToken {
   let isCancelled = false
-  const callbacks: Array<() => void> = []
+  let cancelReason: string | undefined
+  const callbacks: Array<(reason?: string) => void> = []
 
   return {
     get isCancelled() {
       return isCancelled
     },
-    cancel() {
-      isCancelled = true
-      callbacks.forEach(cb => cb())
+    get reason() {
+      return cancelReason
     },
-    onCancelled(callback: () => void) {
+    cancel(reason?: string) {
+      if (isCancelled)
+        return
+      isCancelled = true
+      cancelReason = reason ?? 'cancelled'
+      callbacks.forEach(cb => cb(cancelReason))
+    },
+    onCancelled(callback: (reason?: string) => void) {
+      if (isCancelled) {
+        callback(cancelReason)
+        return
+      }
       callbacks.push(callback)
     },
   }

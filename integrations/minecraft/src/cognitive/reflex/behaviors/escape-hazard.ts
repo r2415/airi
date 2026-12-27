@@ -115,7 +115,7 @@ export function isInHazard(bot: HazardBotLike): boolean {
  * Stop active body controllers before an urgent escape reflex takes over.
  * Releases pathfinder, pvp, digging, consuming, and held movement states.
  */
-export function interruptBotBody(mineflayer: MineflayerWithAgents): void {
+export function interruptBotBody(mineflayer: MineflayerWithAgents, reason = 'hazard_escape'): void {
   const bot = mineflayer.bot as unknown as HazardBotLike | undefined
   if (!bot)
     return
@@ -153,7 +153,7 @@ export function interruptBotBody(mineflayer: MineflayerWithAgents): void {
   catch {}
 
   try {
-    mineflayer.emit?.('interrupt')
+    mineflayer.emit?.('interrupt', reason)
   }
   catch {}
 }
@@ -187,7 +187,7 @@ export const escapeHazardBehavior: ReflexBehavior = {
     // When invoked through ReflexRuntime, preemption already calls interruptBotBody before starting.
     // Call it here only for direct standalone invocations without an execution guard.
     if (!api.execution)
-      interruptBotBody(api.bot)
+      interruptBotBody(api.bot, 'hazard_escape')
 
     const startedInWater = Boolean(bot.entity?.isInWater)
     const deadline = Date.now() + ESCAPE_TIMEOUT_MS

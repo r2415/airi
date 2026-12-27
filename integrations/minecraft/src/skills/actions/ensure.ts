@@ -77,8 +77,9 @@ export async function ensurePlanks(
       // If no logs available, gather more wood
       if (availableLogs.length === 0) {
         logger.log(`Bot: Not enough logs. Gathering ${logsNeeded} logs.`)
+        let gatherResult
         try {
-          await gatherWood(mineflayer, logsNeeded, 80, { signal: localAbort.signal })
+          gatherResult = await gatherWood(mineflayer, logsNeeded, 80, { signal: localAbort.signal })
         }
         catch (error) {
           if (localAbort.signal.aborted || (error instanceof ActionError && error.code === 'INTERRUPTED'))
@@ -86,8 +87,23 @@ export async function ensurePlanks(
           throw new ActionError('RESOURCE_MISSING', 'Could not gather wood', { item: 'log', count: logsNeeded, originalError: error })
         }
 
-        if (localAbort.signal.aborted)
-          throw new ActionError('INTERRUPTED', 'Interrupted while ensuring planks')
+        if (gatherResult.interrupted || gatherResult.status === 'cancelled' || localAbort.signal.aborted) {
+          throw new ActionError('INTERRUPTED', 'Interrupted while gathering wood for planks', {
+            item: 'log',
+            count: logsNeeded,
+            reason: gatherResult.reason,
+            data: gatherResult,
+          })
+        }
+
+        if (gatherResult.acquired <= 0) {
+          throw new ActionError('RESOURCE_MISSING', `Could not gather wood (${gatherResult.reason})`, {
+            item: 'log',
+            count: logsNeeded,
+            reason: gatherResult.reason,
+            data: gatherResult,
+          })
+        }
 
         // Check if we actually got wood
         const newLogs = mineflayer.bot.inventory.items().filter(item => item.name.includes('log'))
@@ -356,13 +372,18 @@ async function ensureMined(
       retries++
       logger.log(`Bot: Gathering more ${itemName}...`)
       try {
-        const collected = await collectBlock(mineflayer, blockType, requiredCount - count, maxDistance, {
+        const collectResult = await collectBlock(mineflayer, blockType, requiredCount - count, maxDistance, {
           signal: localAbort.signal,
+          unit: 'items',
         })
-        if (localAbort.signal.aborted)
-          throw new ActionError('INTERRUPTED', `Interrupted while gathering ${itemName}`)
+        if (collectResult.interrupted || collectResult.status === 'cancelled' || localAbort.signal.aborted) {
+          throw new ActionError('INTERRUPTED', `Interrupted while gathering ${itemName}`, {
+            reason: collectResult.reason,
+            data: collectResult,
+          })
+        }
 
-        if (collected <= 0 && moveAwayOnEmpty) {
+        if (collectResult.acquired <= 0 && moveAwayOnEmpty) {
           await moveAway(mineflayer, 10)
           if (localAbort.signal.aborted)
             throw new ActionError('INTERRUPTED', `Interrupted while gathering ${itemName}`)

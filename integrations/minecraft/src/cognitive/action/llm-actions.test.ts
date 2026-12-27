@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { collectBlock } from '../../skills/actions/collect-block'
 import { breakBlockAt } from '../../skills/actions/world-interactions'
 import { actionsList } from './llm-actions'
 
@@ -7,6 +8,10 @@ vi.mock('../../skills/actions/world-interactions', () => ({
   activateNearestBlock: vi.fn(),
   breakBlockAt: vi.fn(async () => true),
   placeBlock: vi.fn(),
+}))
+
+vi.mock('../../skills/actions/collect-block', () => ({
+  collectBlock: vi.fn(),
 }))
 
 function getMineBlockAtAction() {
@@ -68,5 +73,132 @@ describe('llm-actions mineBlockAt', () => {
 
     const perform = skipAction!.perform({} as any)
     expect(perform()).toBe('Skipped turn')
+  })
+})
+
+describe('llm-actions collectBlocks', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
+  function getCollectBlocksAction() {
+    const action = actionsList.find(item => item.name === 'collectBlocks')
+    if (!action)
+      throw new Error('collectBlocks action missing')
+    return action
+  }
+
+  it.each([
+    {
+      name: 'break failure',
+      mockResult: {
+        target: 'oak_log',
+        unit: 'blocks' as const,
+        requested: 3,
+        broken: 0,
+        collectedBlocks: 0,
+        acquired: 0,
+        acquiredByItem: {} as Record<string, number>,
+        status: 'failed' as const,
+        reason: 'break_failed',
+        interrupted: false,
+      },
+    },
+    {
+      name: 'drop not collected',
+      mockResult: {
+        target: 'oak_log',
+        unit: 'blocks' as const,
+        requested: 3,
+        broken: 1,
+        collectedBlocks: 0,
+        acquired: 0,
+        acquiredByItem: {} as Record<string, number>,
+        status: 'failed' as const,
+        reason: 'drop_not_collected',
+        interrupted: false,
+      },
+    },
+    {
+      name: 'cancelled with 0 acquired preserves reason',
+      mockResult: {
+        target: 'oak_log',
+        unit: 'blocks' as const,
+        requested: 3,
+        broken: 0,
+        collectedBlocks: 0,
+        acquired: 0,
+        acquiredByItem: {} as Record<string, number>,
+        status: 'cancelled' as const,
+        reason: 'hazard_escape',
+        interrupted: true,
+      },
+    },
+    {
+      name: 'cancelled with 1 of 3 acquired',
+      mockResult: {
+        target: 'oak_log',
+        unit: 'blocks' as const,
+        requested: 3,
+        broken: 1,
+        collectedBlocks: 1,
+        acquired: 1,
+        acquiredByItem: { oak_log: 1 } as Record<string, number>,
+        status: 'cancelled' as const,
+        reason: 'hazard_escape',
+        interrupted: true,
+      },
+    },
+    {
+      name: 'partial 1 of 3 acquired',
+      mockResult: {
+        target: 'oak_log',
+        unit: 'blocks' as const,
+        requested: 3,
+        broken: 1,
+        collectedBlocks: 1,
+        acquired: 1,
+        acquiredByItem: { oak_log: 1 } as Record<string, number>,
+        status: 'partial' as const,
+        reason: 'resource_missing',
+        interrupted: false,
+      },
+    },
+    {
+      name: 'completed 3 of 3 acquired',
+      mockResult: {
+        target: 'oak_log',
+        unit: 'blocks' as const,
+        requested: 3,
+        broken: 3,
+        collectedBlocks: 3,
+        acquired: 3,
+        acquiredByItem: { oak_log: 3 } as Record<string, number>,
+        status: 'completed' as const,
+        reason: 'ok',
+        interrupted: false,
+      },
+    },
+  ])('returns structured ActionOutcome for $name', async ({ mockResult }) => {
+    vi.mocked(collectBlock).mockResolvedValueOnce(mockResult)
+    const action = getCollectBlocksAction()
+    const perform = action.perform({} as any)
+
+    const outcome = await perform('oak_log', 3)
+
+    expect(outcome).toMatchObject({
+      __actionOutcome: true,
+      status: mockResult.status,
+      reason: mockResult.reason,
+      data: {
+        target: mockResult.target,
+        unit: mockResult.unit,
+        requested: mockResult.requested,
+        broken: mockResult.broken,
+        collectedBlocks: mockResult.collectedBlocks,
+        acquired: mockResult.acquired,
+        acquiredByItem: mockResult.acquiredByItem,
+      },
+    })
   })
 })

@@ -15,32 +15,10 @@ Mineflayer에서는 현재 동작을 고치고, Fabric으로 옮길 때도 같�
 
 | 순서 | 플레이어가 확인할 변화 | 먼저 해결할 문제 |
 | --- | --- | --- |
-| P0-1 | 말없이 물에 빠져도 봇이 수면으로 올라간다. | 위험 감지 주기와 이동 제어권 |
 | P0-2 | 봇이 중단 사유와 실제 획득량을 구분한다. | 실행기, 작업 큐, 인벤토리 간 결과 불일치 |
 | P0-3 | 다른 플레이어가 대화만으로 봇을 멈출 수 없다. | 제어 권한과 모델의 직접 호출 범위 |
 | P1 | 봇이 보이는 자원을 찾고, 막히면 다른 방법을 택한다. | 관측 범위와 목표별 진행 판정 |
 | P2 | 봇이 인사에 답하고, 재접속 후 거점을 기억한다. | 시선 제어, 대화 속도, 기억의 유효 범위 |
-
-## P0-1. 위험을 매 물리 틱에 확인한다
-
-[인지 초기화](../src/cognitive/index.ts)의 `onTick` 콜백은 비어 있다.
-[ReflexManager](../src/cognitive/reflex/reflex-manager.ts)는 신호가 들어오거나 명시적으로 상태를 갱신할 때 행동을 평가한다.
-따라서 새 신호가 없는 동안 용암 진입이나 산소 저하를 즉시 감지한다고 보장할 수 없다.
-[ReflexRuntime](../src/cognitive/reflex/runtime.ts)은 비동기 행동이 진행 중이면 점수를 비교하기 전에 반환한다.
-이 잠금은 식사 중 무기 교체를 막지만, 탈출도 최대 10초의 잠금에 걸릴 수 있다.
-
-1. `ReflexManager.init`에서 `physicsTick`을 한 번 구독하고, `destroy`에서 해제한다.
-2. 매 틱 fast-path에서는 [기존 탈출 조건](../src/cognitive/reflex/behaviors/escape-hazard.ts)만 먼저 확인한다. 위험이 없거나 이미 탈출 중이면 전체 `ReflexRuntime.tick()`을 호출하지 않고, 주변 플레이어 목록과 지도는 매 틱 다시 만들지 않는다.
-3. 탈출만 진행 중인 식사나 방어를 선점할 수 있게 한다. 일반 피격은 진행 중인 식사를 중단하지 않는다.
-4. 모듈 전역 재진입 플래그인 [escape-hazard.ts](../src/cognitive/reflex/behaviors/escape-hazard.ts)의 `escapeInFlight`와 [defend.ts](../src/cognitive/reflex/behaviors/defend.ts)의 `combatInFlight`를 제거한다. 봇·인스턴스별로 현재 행동과 실행 번호를 관리하고, 선점 시 이전 번호를 무효화한다.
-5. 탈출 선점 시 `pathfinder.setGoal(null)`만 호출하지 않는다. `bot.deactivateItem()`([식사](../src/cognitive/reflex/behaviors/auto-eat.ts)의 `bot.consume()` 취소), `bot.stopDigging()`(채굴 취소), [전투](../src/skills/combat.ts) `attackEntity`의 `while` 루프 및 `collectNearbyDrops()` 즉시 탈출을 함께 수행한다.
-6. 각 비동기 대기 직후와 종료 처리에서 실행 번호를 확인한다. 이전 행동은 새 경로, 이동 키, `reflexEngaged`를 해제할 수 없다.
-7. `reflexEngaged === true`인 동안 [Brain](../src/cognitive/conscious/brain.ts)의 `runControlActionWorker`가 `pendingControlActions`의 다음 제어 작업을 시작하지 못하도록 보류 게이트를 둔다. 안전해지면 현재 위치와 남은 목표를 다시 확인하되, 사용자가 중지한 작업은 재개하지 않는다.
-8. 익사 탈출 조건을 시나리오에 맞춘다. 현재 `drowning`은 `oxygenLevel <= 6`일 때만 켜지고 산소가 7 이상이 되면 즉시 종료되므로, 수면 부상 직후 다시 가라앉지 않도록 인접 안전 지면 이탈 기준을 함께 확인한다.
-
-[patchedGoto](../src/skills/patched-goto.ts)는 목표 객체가 같은 경우에만 경로를 해제한다.
-이 검사를 유지하고, 실행 번호는 경로 밖의 키 입력과 늦게 끝나는 비동기 행동까지 보호한다.
-연결 종료 시에는 기존 실행 번호를 모두 무효화한다.
 
 ## P0-2. 행동 결과와 실제 획득량을 일치시킨다
 
@@ -84,7 +62,7 @@ Mineflayer에서는 현재 동작을 고치고, Fabric으로 옮길 때도 같�
 - 일시 정지와 재개는 기존 설정 `config.bot.masterUsername`(`BOT_MASTER_USERNAME`, [config.ts](../src/composables/config.ts))이 확인된 발화자 또는 [AiriBridge](../src/airi/airi-bridge.ts)의 `spark:command`(`intent: 'pause' | 'resume'`) 같은 신뢰한 제어 채널에만 연결한다.
 - [Mineflayer 코어](../src/libs/mineflayer/core.ts)의 `#` 명령어 리스너도 같은 권한 검증을 거치거나 신뢰 제어 채널 외에는 비활성화한다.
 - 일반 채팅은 발화자 정보와 함께 외부 데이터로 전달한다.
-- 모델에 허용할 `botCall` allowlist와 인자를 명시한다. 관측은 P1의 관측 규칙을, `setControlState`·`lookAt`·`look` 같은 몸 제어 메서드는 P0-1의 제어권 검사를 거친다.
+- 모델에 허용할 `botCall` allowlist와 인자를 명시한다. 관측은 P1의 관측 규칙을, `setControlState`·`lookAt`·`look` 같은 몸 제어 메서드는 탈출 선점·제어권 검사를 거친다.
 - 모든 `bot.chat` 송신 경로를 단일 송신 래퍼로 모은다. 전송 직전에 각 줄을 검사해 서버 명령(`/`)으로 해석되는 줄을 차단하고, P2의 길이 분할·중복 방지도 같은 래퍼에 둔다.
 - [계획 프롬프트](../src/cognitive/conscious/prompts/brain-prompt.md)와 호출 목록을 함께 수정한다. 실행 단계에서도 같은 제한을 적용한다.
 
@@ -157,8 +135,7 @@ Brain에는 행동 없는 후속 판단과 연속 오류에 대한 제한이 있
 | 가림 | 벽 뒤에 광물과 플레이어를 둔 뒤 벽을 제거한다. | 제거 전에는 좌표 노출과 인사 반응이 없다. 제거 후 시야에 들어오면 관측한다. |
 | 반복과 재접속 | 같은 목표가 5회 막힌 뒤 재접속한다. | 재계획은 1회다. 재접속 후 `physicsTick` 위험 감지 구독은 1개이며, 다른 서버·차원의 거점을 읽지 않는다. |
 
-첫 변경은 [반사 관리자 테스트](../src/cognitive/reflex/reflex-manager.test.ts), [반사 런타임 테스트](../src/cognitive/reflex/runtime.test.ts), [탈출 행동 테스트](../src/cognitive/reflex/behaviors/escape-hazard.test.ts), [식사 행동 테스트](../src/cognitive/reflex/behaviors/auto-eat.test.ts), [방어 행동 테스트](../src/cognitive/reflex/behaviors/defend.test.ts)에 무신호 탈출, 선점 중단(`consume`/`dig`/`combat`), 늦은 종료, 재접속 중복 구독 방지 사례를 추가하는 것이다.
-다음으로 [실행기 테스트](../src/cognitive/action/task-executor.test.ts), [액션 테스트](../src/cognitive/action/llm-actions.test.ts), [작업 큐 테스트](../src/cognitive/conscious/brain.test.ts), [계획 실행기 테스트](../src/cognitive/conscious/js-planner.test.ts), [인벤토리 테스트](../src/skills/inventory.test.ts)에서 공통 종료 결과, 획득량, `botCall` allowlist, 수령 미확인 실패를 확인한다.
+현재 테스트 작업은 [실행기 테스트](../src/cognitive/action/task-executor.test.ts), [액션 테스트](../src/cognitive/action/llm-actions.test.ts), [작업 큐 테스트](../src/cognitive/conscious/brain.test.ts), [계획 실행기 테스트](../src/cognitive/conscious/js-planner.test.ts), [인벤토리 테스트](../src/skills/inventory.test.ts)에서 공통 종료 결과, 획득량, `botCall` allowlist, 수령 미확인 실패를 확인한다.
 [이동 테스트](../src/skills/navigation.test.ts)의 경로 교체와 정체 복구 사례는 계속 통과해야 한다.
 
 현재 설치본은 Mineflayer 4.39.1과 [저장소 패치](../../../patches/mineflayer-pathfinder.patch)를 적용한 pathfinder 2.4.5다.

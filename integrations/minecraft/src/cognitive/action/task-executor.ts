@@ -1,21 +1,41 @@
 import type { Mineflayer } from '../../libs/mineflayer/core'
 import type { Logger } from '../../utils/logger'
 import type { CancellationToken } from '../conscious/task-state'
-import type { ActionInstruction } from './types'
+import type { ActionExecutionResult, ActionInstruction } from './types'
 
 import { EventEmitter } from 'node:events'
 
+import { errorMessageFrom } from '@moeru/std'
+
 import { ActionError } from '../../utils/errors'
 import { ActionRegistry } from './action-registry'
+import { isActionOutcome, normalizeCancelReason } from './types'
 
 interface TaskExecutorConfig {
   logger: Logger
+}
+
+export interface ExecuteActionOptions {
+  actionId?: number | string
+}
+
+function resolvePreferredCancelReason(primary?: string, secondary?: string): string {
+  if (primary && primary !== 'cancelled')
+    return primary
+  if (secondary) {
+    const normalizedSecondary = normalizeCancelReason(secondary)
+    if (normalizedSecondary !== 'cancelled')
+      return normalizedSecondary
+  }
+  return primary ?? 'cancelled'
 }
 
 export class TaskExecutor extends EventEmitter {
   private logger: Logger
   private initialized = false
   private actionRegistry: ActionRegistry
+  private mineflayer: Mineflayer | null = null
+  private nextActionId = 0
 
   constructor(config: TaskExecutorConfig) {
     super()
@@ -35,45 +55,76 @@ export class TaskExecutor extends EventEmitter {
    * Set the mineflayer instance for action execution
    */
   public setMineflayer(mineflayer: Mineflayer): void {
+    this.mineflayer = mineflayer
     this.actionRegistry.setMineflayer(mineflayer)
   }
 
   public async destroy(): Promise<void> {
     this.initialized = false
+    this.mineflayer = null
   }
 
   public async executeAction(action: ActionInstruction, cancellationToken?: CancellationToken): Promise<void> {
-    try {
-      await this.executeActionWithResult(action, cancellationToken)
-    }
-    catch {
-      // Errors handled in runSingleAction event emission
-    }
+    await this.executeActionWithResult(action, cancellationToken)
   }
 
-  public async executeActionWithResult(action: ActionInstruction, cancellationToken?: CancellationToken): Promise<unknown> {
+  public async executeActionWithResult(
+    action: ActionInstruction,
+    cancellationToken?: CancellationToken,
+    options?: ExecuteActionOptions,
+  ): Promise<ActionExecutionResult> {
     if (!this.initialized) {
       throw new Error('TaskExecutor not initialized')
     }
 
+    const actionId = options?.actionId ?? ++this.nextActionId
+
     if (cancellationToken?.isCancelled) {
+      const reason = normalizeCancelReason(cancellationToken.reason)
       this.logger.log('Action execution cancelled before start')
-      return 'Action cancelled'
+      return {
+        actionId,
+        status: 'cancelled',
+        reason,
+        message: 'Action cancelled before start',
+      }
     }
 
-    return this.runSingleAction(action, cancellationToken)
+    return this.runSingleAction(action, actionId, cancellationToken)
   }
 
-  private async runSingleAction(action: ActionInstruction, cancellationToken?: CancellationToken): Promise<unknown> {
-    this.emit('action:started', { action })
+  private async runSingleAction(
+    action: ActionInstruction,
+    actionId: number | string,
+    cancellationToken?: CancellationToken,
+  ): Promise<ActionExecutionResult> {
+    this.emit('action:started', { action, actionId })
 
     const abortController = new AbortController()
-    if (cancellationToken?.isCancelled) {
-      abortController.abort()
+    let cancelReason: string | undefined
+
+    const markCancelled = (rawReason?: string) => {
+      const normalized = normalizeCancelReason(rawReason)
+      if (!cancelReason || (cancelReason === 'cancelled' && normalized !== 'cancelled'))
+        cancelReason = normalized
+      if (!abortController.signal.aborted)
+        abortController.abort(cancelReason)
     }
-    cancellationToken?.onCancelled(() => {
-      abortController.abort()
+
+    if (cancellationToken?.isCancelled) {
+      markCancelled(cancellationToken.reason)
+    }
+    cancellationToken?.onCancelled((reason) => {
+      markCancelled(reason)
     })
+
+    const onMineflayerInterrupt = (reason?: string) => {
+      markCancelled(reason)
+    }
+    const listenInterrupt = action.tool !== 'stop'
+    if (listenInterrupt) {
+      this.mineflayer?.on?.('interrupt', onMineflayerInterrupt)
+    }
 
     try {
       const step = {
@@ -81,28 +132,102 @@ export class TaskExecutor extends EventEmitter {
         tool: action.tool,
         params: action.params,
       }
-      const result = await this.actionRegistry.performAction(step, {
+      const rawResult = await this.actionRegistry.performAction(step, {
         signal: abortController.signal,
       })
 
-      if (cancellationToken?.isCancelled) {
-        this.emit('action:cancelled', { action })
-        return result
+      if (isActionOutcome(rawResult)) {
+        if (cancelReason !== undefined || rawResult.status === 'cancelled') {
+          const envelope: ActionExecutionResult = {
+            actionId,
+            status: 'cancelled',
+            reason: resolvePreferredCancelReason(cancelReason, rawResult.reason),
+            ...(rawResult.message !== undefined && { message: rawResult.message }),
+            ...(rawResult.data !== undefined && { data: rawResult.data }),
+          }
+          this.logger.withFields({ tool: action.tool, actionId, reason: envelope.reason }).log('Action execution cancelled')
+          this.emit('action:cancelled', { action, result: envelope })
+          return envelope
+        }
+
+        const envelope: ActionExecutionResult = {
+          actionId,
+          status: rawResult.status,
+          reason: rawResult.reason,
+          ...(rawResult.message !== undefined && { message: rawResult.message }),
+          ...(rawResult.data !== undefined && { data: rawResult.data }),
+        }
+
+        if (envelope.status === 'failed') {
+          const failureError = new Error(envelope.message ?? envelope.reason)
+          this.logger.withError(failureError).error('Action execution failed')
+          this.emit('action:failed', { action, error: failureError, result: envelope })
+          return envelope
+        }
+
+        this.emit('action:completed', { action, result: envelope })
+        return envelope
       }
 
-      this.emit('action:completed', { action, result })
-      return result
+      if (cancelReason !== undefined) {
+        const envelope: ActionExecutionResult = {
+          actionId,
+          status: 'cancelled',
+          reason: cancelReason,
+          data: rawResult,
+        }
+        this.logger.withFields({ tool: action.tool, actionId, reason: envelope.reason }).log('Action execution cancelled')
+        this.emit('action:cancelled', { action, result: envelope })
+        return envelope
+      }
+
+      const envelope: ActionExecutionResult = {
+        actionId,
+        status: 'completed',
+        reason: 'ok',
+        data: rawResult,
+      }
+      this.emit('action:completed', { action, result: envelope })
+      return envelope
     }
     catch (error) {
-      if (cancellationToken?.isCancelled || (error instanceof ActionError && error.code === 'INTERRUPTED')) {
-        this.logger.withFields({ tool: action.tool }).log('Action execution interrupted')
-        this.emit('action:cancelled', { action, error })
-        return undefined
+      const isCancelled = cancelReason !== undefined || (error instanceof ActionError && error.code === 'INTERRUPTED')
+      if (isCancelled) {
+        const errorReason = error instanceof ActionError && typeof error.context?.reason === 'string'
+          ? error.context.reason
+          : undefined
+        const errorData = error instanceof ActionError ? error.context?.data : undefined
+        const message = errorMessageFrom(error) ?? String(error)
+        const envelope: ActionExecutionResult = {
+          actionId,
+          status: 'cancelled',
+          reason: resolvePreferredCancelReason(cancelReason, errorReason),
+          message,
+          ...(errorData !== undefined && { data: errorData }),
+        }
+        this.logger.withFields({ tool: action.tool, actionId, reason: envelope.reason }).log('Action execution interrupted')
+        this.emit('action:cancelled', { action, error, result: envelope })
+        return envelope
       }
 
+      const message = errorMessageFrom(error) ?? String(error)
+      const reason = error instanceof ActionError ? error.code.toLowerCase() : 'error'
+      const data = error instanceof ActionError ? error.context : undefined
+      const envelope: ActionExecutionResult = {
+        actionId,
+        status: 'failed',
+        reason,
+        message,
+        ...(data !== undefined && { data }),
+      }
       this.logger.withError(error).error('Action execution failed')
-      this.emit('action:failed', { action, error })
-      throw error
+      this.emit('action:failed', { action, error, result: envelope })
+      return envelope
+    }
+    finally {
+      if (listenInterrupt) {
+        this.mineflayer?.off?.('interrupt', onMineflayerInterrupt)
+      }
     }
   }
 

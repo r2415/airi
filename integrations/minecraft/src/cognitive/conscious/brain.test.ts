@@ -1159,4 +1159,259 @@ describe('brain control action queue', () => {
     brain.destroy()
     reflexManager.destroy()
   })
+
+  it('holds hazard_escape cancellation feedback until safe, clears dependent actions, and formats acquired counts', async () => {
+    const deps: any = createDeps('await skip()')
+    const engagedListeners = new Set<(engaged: boolean, reason: 'normal' | 'disconnected' | 'destroyed') => void>()
+    let engaged = false
+    const collectOutcome = {
+      actionId: 1,
+      status: 'cancelled' as const,
+      reason: 'hazard_escape',
+      message: 'Collect [oak_log]: cancelled (hazard_escape), acquired 1/3, broken 1',
+      data: {
+        target: 'oak_log',
+        unit: 'blocks' as const,
+        requested: 3,
+        broken: 1,
+        collectedBlocks: 1,
+        acquired: 1,
+        acquiredByItem: { oak_log: 1 },
+      },
+    }
+    deps.minecraftContextService = { bindBot: vi.fn(), unbindBot: vi.fn() }
+    deps.taskExecutor.off = vi.fn()
+    deps.taskExecutor.getAvailableActions = vi.fn(() => [
+      createAsyncControlAction('collectBlocks'),
+      createAsyncControlAction('craftRecipe'),
+    ])
+    deps.taskExecutor.executeActionWithResult = vi.fn(async () => {
+      engaged = true
+      return collectOutcome
+    })
+    deps.eventBus.subscribe = vi.fn(() => () => {})
+    deps.reflexManager = {
+      getContextSnapshot: vi.fn(() => ({
+        ...createReflexSnapshot(),
+        autonomy: { followPlayer: null, followActive: false, reflexEngaged: engaged },
+      })),
+      clearFollowTarget: vi.fn(),
+      isReflexEngaged: vi.fn(() => engaged),
+      isDisconnected: vi.fn(() => false),
+      onReflexEngagedChange: vi.fn((listener: (value: boolean, reason: 'normal' | 'disconnected' | 'destroyed') => void) => {
+        engagedListeners.add(listener)
+        return () => engagedListeners.delete(listener)
+      }),
+    }
+
+    const brain: any = new Brain(deps)
+    const bot = { interrupt: vi.fn() }
+    brain.init(bot)
+    const enqueueSpy = vi.fn<(bot: unknown, event: any) => Promise<void>>(async () => undefined)
+    brain.enqueueEvent = enqueueSpy
+
+    await brain.enqueueControlAction(bot, { tool: 'collectBlocks', params: { type: 'oak_log', num: 3 } }, 1)
+    await brain.enqueueControlAction(bot, { tool: 'craftRecipe', params: { recipe_name: 'oak_planks', num: 1 } }, 1)
+    await new Promise(resolve => setTimeout(resolve, 25))
+
+    const snapshotDuringEscape = brain.getDebugSnapshot()
+    expect(snapshotDuringEscape.actionQueue.counts.total).toBe(0)
+    const collectEntries = snapshotDuringEscape.actionQueue.recent.filter((entry: any) => entry.tool === 'collectBlocks')
+    expect(collectEntries).toHaveLength(1)
+    expect(collectEntries[0]).toMatchObject({
+      state: 'cancelled',
+      reason: 'hazard_escape',
+      data: { requested: 3, broken: 1, acquired: 1, acquiredByItem: { oak_log: 1 } },
+    })
+    const craftEntries = snapshotDuringEscape.actionQueue.recent.filter((entry: any) => entry.tool === 'craftRecipe')
+    expect(craftEntries).toHaveLength(1)
+    expect(craftEntries[0].state).toBe('cancelled')
+    expect(enqueueSpy).not.toHaveBeenCalled()
+
+    engaged = false
+    for (const listener of engagedListeners) listener(false, 'normal')
+    await new Promise(resolve => setTimeout(resolve, 25))
+
+    expect(enqueueSpy).toHaveBeenCalledTimes(1)
+    const feedbackEvent = enqueueSpy.mock.calls[0]![1]
+    expect(feedbackEvent.payload).toMatchObject({
+      status: 'cancelled',
+      reason: 'hazard_escape',
+      data: { requested: 3, broken: 1, acquired: 1, acquiredByItem: { oak_log: 1 } },
+    })
+    const userMessage = brain.buildUserMessage(feedbackEvent, '')
+    expect(userMessage).toContain('Cancelled (hazard_escape)')
+    expect(userMessage).toContain('blocks=1/3 oak_log')
+    expect(userMessage).toContain('remaining=2 blocks')
+    expect(userMessage).toContain('acquired=1')
+    expect(deps.taskExecutor.executeActionWithResult).toHaveBeenCalledTimes(1)
+    brain.destroy()
+  })
+
+  it('reports remaining blocks from collectedBlocks rather than acquired items on multi-drop ore', () => {
+    const deps: any = createDeps('await skip()')
+    const brain: any = new Brain(deps)
+    const feedbackEvent = {
+      type: 'feedback',
+      payload: {
+        actionId: 2,
+        status: 'partial',
+        reason: 'resource_missing',
+        action: { tool: 'collectBlocks', params: { type: 'copper_ore', num: 3 } },
+        data: {
+          target: 'copper_ore',
+          unit: 'blocks' as const,
+          requested: 3,
+          broken: 1,
+          collectedBlocks: 1,
+          acquired: 4,
+          acquiredByItem: { raw_copper: 4 },
+        },
+      },
+      source: { type: 'system', id: 'executor' },
+      timestamp: Date.now(),
+    }
+
+    const userMessage = brain.buildUserMessage(feedbackEvent, '')
+    expect(userMessage).toContain('Partial (resource_missing)')
+    expect(userMessage).toContain('blocks=1/3 copper_ore')
+    expect(userMessage).toContain('remaining=2 blocks')
+    expect(userMessage).toContain('acquired=4')
+    expect(userMessage).toContain('"raw_copper":4')
+  })
+
+  it('keeps independent separate-turn actions queued and executes them when collectBlocks ends partial', async () => {
+    const deps: any = createDeps('await skip()')
+    deps.minecraftContextService = { bindBot: vi.fn(), unbindBot: vi.fn() }
+    deps.taskExecutor.off = vi.fn()
+    deps.taskExecutor.getAvailableActions = vi.fn(() => [
+      createAsyncControlAction('collectBlocks'),
+      createAsyncControlAction('craftRecipe'),
+      createAsyncControlAction('goToCoordinate'),
+    ])
+    deps.taskExecutor.executeActionWithResult = vi.fn(async (action: { tool: string }) => {
+      if (action.tool === 'collectBlocks') {
+        return {
+          actionId: 1,
+          status: 'partial',
+          reason: 'resource_missing',
+          data: {
+            target: 'oak_log',
+            unit: 'blocks',
+            requested: 3,
+            broken: 1,
+            collectedBlocks: 1,
+            acquired: 1,
+            acquiredByItem: { oak_log: 1 },
+          },
+        }
+      }
+      return {
+        actionId: 3,
+        status: 'completed',
+        reason: 'ok',
+        data: { ok: true },
+      }
+    })
+    deps.eventBus.subscribe = vi.fn(() => () => {})
+
+    const brain: any = new Brain(deps)
+    const bot = { interrupt: vi.fn() }
+    brain.init(bot)
+    const enqueueSpy = vi.fn<(bot: unknown, event: any) => Promise<void>>(async () => undefined)
+    brain.enqueueEvent = enqueueSpy
+
+    await brain.enqueueControlAction(bot, { tool: 'collectBlocks', params: { type: 'oak_log', num: 3 } }, 1)
+    await brain.enqueueControlAction(bot, { tool: 'craftRecipe', params: { recipe_name: 'oak_planks', num: 1 } }, 1)
+    await brain.enqueueControlAction(bot, { tool: 'goToCoordinate', params: { x: 10, y: 64, z: 0, closeness: 1 } }, 2)
+    await new Promise(resolve => setTimeout(resolve, 40))
+
+    const recent = brain.getDebugSnapshot().actionQueue.recent
+    expect(recent.find((entry: any) => entry.tool === 'collectBlocks')?.state).toBe('partial')
+    expect(recent.find((entry: any) => entry.tool === 'craftRecipe')?.state).toBe('cancelled')
+    expect(recent.find((entry: any) => entry.tool === 'goToCoordinate')?.state).toBe('completed')
+
+    const executedTools = deps.taskExecutor.executeActionWithResult.mock.calls.map((call: Array<{ tool: string }>) => call[0]?.tool)
+    expect(executedTools).toEqual(['collectBlocks', 'goToCoordinate'])
+    expect(enqueueSpy.mock.calls.some(call => call[1]?.payload?.status === 'partial')).toBe(true)
+    expect(enqueueSpy.mock.calls.some(call => call[1]?.payload?.action?.tool === 'goToCoordinate' && call[1]?.payload?.status === 'completed')).toBe(true)
+    brain.destroy()
+  })
+
+  it('clears pending dependent actions and emits one partial feedback event', async () => {
+    const deps: any = createDeps('await skip()')
+    deps.minecraftContextService = { bindBot: vi.fn(), unbindBot: vi.fn() }
+    deps.taskExecutor.off = vi.fn()
+    deps.taskExecutor.getAvailableActions = vi.fn(() => [
+      createAsyncControlAction('collectBlocks'),
+      createAsyncControlAction('craftRecipe'),
+    ])
+    deps.taskExecutor.executeActionWithResult = vi.fn(async () => ({
+      actionId: 1,
+      status: 'partial',
+      reason: 'resource_missing',
+      message: 'Collect [oak_log]: partial (resource_missing), acquired 1/3, broken 1',
+      data: {
+        target: 'oak_log',
+        unit: 'blocks',
+        requested: 3,
+        broken: 1,
+        collectedBlocks: 1,
+        acquired: 1,
+        acquiredByItem: { oak_log: 1 },
+      },
+    }))
+    deps.eventBus.subscribe = vi.fn(() => () => {})
+
+    const brain: any = new Brain(deps)
+    const bot = { interrupt: vi.fn() }
+    brain.init(bot)
+    const enqueueSpy = vi.fn<(bot: unknown, event: any) => Promise<void>>(async () => undefined)
+    brain.enqueueEvent = enqueueSpy
+
+    await brain.enqueueControlAction(bot, { tool: 'collectBlocks', params: { type: 'oak_log', num: 3 } }, 1)
+    await brain.enqueueControlAction(bot, { tool: 'craftRecipe', params: { recipe_name: 'oak_planks', num: 1 } }, 1)
+    await new Promise(resolve => setTimeout(resolve, 25))
+
+    expect(enqueueSpy).toHaveBeenCalledTimes(1)
+    const feedbackEvent = enqueueSpy.mock.calls[0]![1]
+    expect(feedbackEvent.payload.status).toBe('partial')
+    expect(feedbackEvent.payload.reason).toBe('resource_missing')
+    expect(brain.getDebugSnapshot().actionQueue.recent.find((entry: any) => entry.tool === 'collectBlocks')?.state).toBe('partial')
+    expect(brain.getDebugSnapshot().actionQueue.recent.find((entry: any) => entry.tool === 'craftRecipe')?.state).toBe('cancelled')
+    expect(deps.taskExecutor.executeActionWithResult).toHaveBeenCalledTimes(1)
+    brain.destroy()
+  })
+
+  it('records DELIVERY_UNCONFIRMED from TaskExecutor as failed rather than cancelled', async () => {
+    const deps: any = createDeps('await skip()')
+    deps.minecraftContextService = { bindBot: vi.fn(), unbindBot: vi.fn() }
+    deps.taskExecutor.off = vi.fn()
+    deps.taskExecutor.getAvailableActions = vi.fn(() => [createAsyncControlAction('givePlayer')])
+    deps.taskExecutor.executeActionWithResult = vi.fn(async () => ({
+      actionId: 1,
+      status: 'failed',
+      reason: 'delivery_unconfirmed',
+      message: 'Failed to give bread to Alex: receipt was not confirmed',
+      data: { receiptConfirmed: false, retryToss: false },
+    }))
+    deps.eventBus.subscribe = vi.fn(() => () => {})
+
+    const brain: any = new Brain(deps)
+    const bot = { interrupt: vi.fn() }
+    brain.init(bot)
+    const enqueueSpy = vi.fn<(bot: unknown, event: any) => Promise<void>>(async () => undefined)
+    brain.enqueueEvent = enqueueSpy
+
+    await brain.enqueueControlAction(bot, { tool: 'givePlayer', params: { player_name: 'Alex', item_name: 'bread', num: 1 } }, 1)
+    await new Promise(resolve => setTimeout(resolve, 25))
+
+    const giveEntry = brain.getDebugSnapshot().actionQueue.recent.find((entry: any) => entry.tool === 'givePlayer')
+    expect(giveEntry?.state).toBe('failed')
+    expect(giveEntry?.reason).toBe('delivery_unconfirmed')
+    expect(enqueueSpy).toHaveBeenCalledTimes(1)
+    expect(enqueueSpy.mock.calls[0]![1].payload.status).toBe('failed')
+    expect(enqueueSpy.mock.calls[0]![1].payload.reason).toBe('delivery_unconfirmed')
+    brain.destroy()
+  })
 })

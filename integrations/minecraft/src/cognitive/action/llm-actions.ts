@@ -1,5 +1,6 @@
 import type { Action } from '../../libs/mineflayer'
 import type { MineflayerWithAgents } from '../types'
+import type { CollectActionData } from './types'
 
 import { Vec3 } from 'vec3'
 import { z } from 'zod'
@@ -11,6 +12,7 @@ import { activateNearestBlock, breakBlockAt, placeBlock } from '../../skills/act
 import { explore } from '../../skills/exploration'
 import { ActionError } from '../../utils/errors'
 import { describeRecipePlan } from '../../utils/recipe-planner'
+import { createActionOutcome, getRemainingCollectionCount } from './types'
 
 import * as skills from '../../skills'
 
@@ -200,8 +202,8 @@ export const actionsList: Action[] = [
       item_name: z.string().describe('The name of the item to give.'),
       num: z.number().int().describe('The number of items to give.').min(1),
     }),
-    perform: mineflayer => async (player_name: string, item_name: string, num: number) => {
-      await skills.giveToPlayer(mineflayer, item_name, player_name, num)
+    perform: (mineflayer, context) => async (player_name: string, item_name: string, num: number) => {
+      await skills.giveToPlayer(mineflayer, item_name, player_name, num, { signal: context?.signal })
       return `Gave [${item_name}]x${num} to player [${player_name}]`
     },
   },
@@ -279,11 +281,21 @@ export const actionsList: Action[] = [
       num: z.number().int().describe('The number of blocks to collect.').min(1),
     }),
     perform: (mineflayer, context) => async (type: string, num: number) => {
-      const collected = await collectBlock(mineflayer, type, num, 16, { signal: context?.signal })
-      if (collected <= 0) {
-        throw new ActionError('RESOURCE_MISSING', `Failed to collect any ${type}`, { type, requested: num, collected })
+      const result = await collectBlock(mineflayer, type, num, 16, { signal: context?.signal, unit: 'blocks' })
+      const data: CollectActionData = {
+        target: result.target,
+        unit: result.unit,
+        requested: result.requested,
+        broken: result.broken,
+        collectedBlocks: result.collectedBlocks,
+        acquired: result.acquired,
+        acquiredByItem: result.acquiredByItem,
       }
-      return `Collected [${type}] x${collected}`
+      const remaining = getRemainingCollectionCount(data)
+      const message = result.unit === 'blocks'
+        ? `Collect [${type}]: ${result.status} (${result.reason}), blocks ${result.collectedBlocks}/${result.requested} (remaining ${remaining} blocks, broken ${result.broken}, acquired ${result.acquired} items)`
+        : `Collect [${type}]: ${result.status} (${result.reason}), acquired ${result.acquired}/${result.requested} items (remaining ${remaining} items, broken ${result.broken})`
+      return createActionOutcome(result.status, result.reason, data, message)
     },
   },
   {
@@ -299,7 +311,7 @@ export const actionsList: Action[] = [
       z: z.number().describe('The z coordinate.'),
       expected_block_type: z.string().optional().describe('Optional: expected block type at the position (e.g. oak_log). If provided and mismatched, the action fails.'),
     }),
-    perform: mineflayer => async (x: number, y: number, z: number, expected_block_type?: string) => {
+    perform: (mineflayer, context) => async (x: number, y: number, z: number, expected_block_type?: string) => {
       const pos = new Vec3(Math.floor(x), Math.floor(y), Math.floor(z))
       if (expected_block_type) {
         const block = mineflayer.bot.blockAt(pos)
@@ -316,7 +328,12 @@ export const actionsList: Action[] = [
         }
       }
 
-      await breakBlockAt(mineflayer, pos.x, pos.y, pos.z)
+      if (context?.signal) {
+        await breakBlockAt(mineflayer, pos.x, pos.y, pos.z, { signal: context.signal })
+      }
+      else {
+        await breakBlockAt(mineflayer, pos.x, pos.y, pos.z)
+      }
       return `Mined block at (${pos.x}, ${pos.y}, ${pos.z})`
     },
   },

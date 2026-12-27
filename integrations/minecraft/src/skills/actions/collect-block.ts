@@ -1,6 +1,7 @@
 import type { Block } from 'prismarine-block'
 
 import type { Mineflayer } from '../../libs/mineflayer'
+import type { CollectBlockResult } from './collection-tracking'
 
 import pathfinder from 'mineflayer-pathfinder'
 
@@ -9,9 +10,24 @@ import { useLogger } from '../../utils/logger'
 import { breakBlockAt } from '../blocks'
 import { patchedGoto } from '../patched-goto'
 import { getNearestBlocks } from '../world'
-import { expandCollectibleBlockAliases } from './block-type-normalizer'
+import {
+  finalizeCollectionResult,
+  mergeItemCounts,
+  resolveCollectibleBlockNames,
+  resolveExpectedDropItemNames,
+  waitForAcquiredItemsDelta,
+} from './collection-tracking'
 import { ensurePickaxe } from './ensure'
+import { computeAcquiredItemsDelta, getItemCountsByNames } from './inventory'
 import { pickupNearbyItems } from './world-interactions'
+
+export type { CollectBlockResult } from './collection-tracking'
+
+export interface CollectBlockOptions {
+  signal?: AbortSignal
+  unit?: 'blocks' | 'items'
+  dropConfirmTimeoutMs?: number
+}
 
 const logger = useLogger()
 
@@ -19,68 +35,129 @@ function isMessagable(err: unknown): err is { message: string } {
   return (err instanceof Error || (typeof err === 'object' && !!err && 'message' in err && typeof err.message === 'string'))
 }
 
+function isExplicitInterruptReason(reason?: string): boolean {
+  if (typeof reason !== 'string')
+    return false
+  const trimmed = reason.trim()
+  return trimmed.length > 0 && trimmed !== 'interrupted'
+}
+
 export async function collectBlock(
   mineflayer: Mineflayer,
   blockType: string,
   num = 1,
   range = 16,
-  options?: { signal?: AbortSignal },
-): Promise<number> {
+  options?: CollectBlockOptions,
+): Promise<CollectBlockResult> {
+  const unit = options?.unit ?? 'blocks'
+  const normalizedBlockType = blockType.trim().toLowerCase()
+
   if (num < 1) {
     logger.log(`Invalid number of blocks to collect: ${num}.`)
-    return 0
+    return {
+      target: normalizedBlockType,
+      unit,
+      requested: num,
+      broken: 0,
+      collectedBlocks: 0,
+      acquired: 0,
+      acquiredByItem: {},
+      status: 'failed',
+      reason: 'invalid_amount',
+      interrupted: false,
+    }
   }
 
   const externalSignal = options?.signal
   const localAbort = new AbortController()
-  if (externalSignal?.aborted)
-    localAbort.abort()
+  let interruptReason: string | undefined
 
-  const onInterrupt = () => {
-    localAbort.abort()
+  const recordInterrupt = (reason?: string) => {
+    if (typeof reason === 'string' && reason.trim() && !interruptReason)
+      interruptReason = reason.trim()
+    localAbort.abort(interruptReason)
   }
 
-  mineflayer.once?.('interrupt', onInterrupt)
-  externalSignal?.addEventListener('abort', onInterrupt, { once: true })
+  const onAbort = () => {
+    const raw = typeof externalSignal?.reason === 'string' ? externalSignal.reason : undefined
+    recordInterrupt(raw)
+  }
 
-  const normalizedBlockType = blockType.trim().toLowerCase()
-  const blockTypes = new Set(expandCollectibleBlockAliases(normalizedBlockType))
+  if (externalSignal?.aborted)
+    onAbort()
+
+  mineflayer.once?.('interrupt', recordInterrupt)
+  externalSignal?.addEventListener('abort', onAbort, { once: true })
+
+  const candidateBlockNames = resolveCollectibleBlockNames(mineflayer, normalizedBlockType)
+  const blockTypes = new Set(candidateBlockNames)
+  const allowedDropItems = resolveExpectedDropItemNames(mineflayer, normalizedBlockType, candidateBlockNames)
 
   // A failed vein can contain many adjacent targets behind the same obstacle.
   const blocked = new Set<string>()
   const maxFailures = 2
   let failures = 0
-  let collected = 0
+  let broken = 0
+  let collectedBlocks = 0
+  let acquired = 0
+  const acquiredByItem: Record<string, number> = {}
+  let interrupted = false
+  let lastFailureReason: string | undefined
+
+  const buildResult = () => finalizeCollectionResult({
+    target: normalizedBlockType,
+    unit,
+    requested: num,
+    broken,
+    collectedBlocks,
+    acquired,
+    acquiredByItem,
+    interrupted,
+    interruptReason,
+    failureReason: lastFailureReason,
+  })
 
   try {
-    while (collected < num && failures < maxFailures && !localAbort.signal.aborted) {
+    if (localAbort.signal.aborted) {
+      interrupted = true
+      return buildResult()
+    }
+
+    while ((unit === 'blocks' ? collectedBlocks < num : acquired < num) && failures < maxFailures && !localAbort.signal.aborted) {
       const blocks = getNearestBlocks(mineflayer, [...blockTypes], range, blocked.size + 1)
       const block = blocks.find(candidate => !blocked.has(candidate.position.toString()))
 
       if (!block) {
-        if (collected === 0)
+        if (acquired === 0)
           logger.log(`No ${blockType} nearby to collect.`)
         else logger.log(`No more ${blockType} nearby to collect.`)
+        lastFailureReason ??= 'resource_missing'
         break
       }
 
       try {
-        // Equip appropriate tool
+        // Prepare tools before recording the inventory baseline so crafting consumption does not skew deltas.
         if (mineflayer.bot.game.gameMode !== 'creative') {
           await mineflayer.bot.tool.equipForBlock(block)
-          if (localAbort.signal.aborted)
-            return collected
+          if (localAbort.signal.aborted) {
+            interrupted = true
+            return buildResult()
+          }
           let itemId = mineflayer.bot.heldItem ? mineflayer.bot.heldItem.type : null
           if (!block.canHarvest(itemId)) {
             logger.log(`Don't have right tools to harvest ${block.name}.`)
             if (block.name.includes('ore') || block.name.includes('stone')) {
               await ensurePickaxe(mineflayer, 1, { signal: localAbort.signal })
-              if (localAbort.signal.aborted)
-                return collected
+              if (localAbort.signal.aborted) {
+                interrupted = true
+                return buildResult()
+              }
               // Re-equip after crafting/ensuring tool and re-check harvestability.
               await mineflayer.bot.tool.equipForBlock(block)
-              if (localAbort.signal.aborted)
-                return collected
+              if (localAbort.signal.aborted) {
+                interrupted = true
+                return buildResult()
+              }
               itemId = mineflayer.bot.heldItem ? mineflayer.bot.heldItem.type : null
             }
             if (!block.canHarvest(itemId)) {
@@ -97,7 +174,7 @@ export async function collectBlock(
         const veinBlocks = findVeinBlocks(mineflayer, block, 100, range, 1)
 
         for (const veinBlock of veinBlocks) {
-          if (collected >= num || localAbort.signal.aborted)
+          if ((unit === 'blocks' ? collectedBlocks >= num : acquired >= num) || localAbort.signal.aborted)
             break
 
           const key = veinBlock.position.toString()
@@ -111,12 +188,13 @@ export async function collectBlock(
             veinBlock.position.z,
           )
           const navResult = await patchedGoto(mineflayer.bot, goal)
-          if (localAbort.signal.aborted)
-            return collected
+          if (localAbort.signal.aborted) {
+            interrupted = true
+            return buildResult()
+          }
           if (!navResult.ok) {
             logger.log(`Failed to reach ${blockType} block: ${navResult.reason} - ${navResult.message}`)
-            if (navResult.reason === 'interrupted')
-              return collected
+            lastFailureReason = 'unreachable'
             blocked.add(key)
             failures++
             if (failures >= maxFailures)
@@ -124,60 +202,121 @@ export async function collectBlock(
             continue
           }
 
-          // Break the block and collect drops
-          const completed = await mineAndCollect(mineflayer, veinBlock, localAbort.signal)
-          if (!completed || localAbort.signal.aborted)
-            return collected
+          const beforeBreakCounts = getItemCountsByNames(mineflayer, allowedDropItems)
+          const broke = await breakBlockAt(mineflayer, veinBlock.position.x, veinBlock.position.y, veinBlock.position.z, {
+            signal: localAbort.signal,
+          })
 
-          failures = 0
-          collected++
+          if (localAbort.signal.aborted) {
+            const immediateDelta = computeAcquiredItemsDelta(beforeBreakCounts, getItemCountsByNames(mineflayer, allowedDropItems))
+            if (immediateDelta.acquired > 0) {
+              acquired += immediateDelta.acquired
+              collectedBlocks++
+              mergeItemCounts(acquiredByItem, immediateDelta.acquiredByItem)
+            }
+            interrupted = true
+            return buildResult()
+          }
+
+          if (!broke) {
+            lastFailureReason = 'break_failed'
+            blocked.add(key)
+            failures++
+            if (failures >= maxFailures)
+              break
+            continue
+          }
+
+          broken++
+
+          const pickupResult = await pickupNearbyItems(mineflayer, 5, { signal: localAbort.signal })
+          if (localAbort.signal.aborted || pickupResult.interrupted) {
+            const immediateDelta = computeAcquiredItemsDelta(beforeBreakCounts, getItemCountsByNames(mineflayer, allowedDropItems))
+            if (immediateDelta.acquired > 0) {
+              acquired += immediateDelta.acquired
+              collectedBlocks++
+              mergeItemCounts(acquiredByItem, immediateDelta.acquiredByItem)
+            }
+            if (localAbort.signal.aborted || isExplicitInterruptReason(pickupResult.reason)) {
+              interrupted = true
+              interruptReason ??= pickupResult.reason
+              return buildResult()
+            }
+            lastFailureReason = 'drop_not_collected'
+            if (immediateDelta.acquired === 0) {
+              failures++
+              if (failures >= maxFailures)
+                break
+            }
+            continue
+          }
+
+          const delta = await waitForAcquiredItemsDelta(mineflayer, allowedDropItems, beforeBreakCounts, {
+            signal: localAbort.signal,
+            timeoutMs: options?.dropConfirmTimeoutMs,
+          })
+          if (delta.acquired > 0) {
+            acquired += delta.acquired
+            collectedBlocks++
+            mergeItemCounts(acquiredByItem, delta.acquiredByItem)
+            failures = 0
+          }
+          else {
+            lastFailureReason = 'drop_not_collected'
+            failures++
+          }
+
+          if (localAbort.signal.aborted) {
+            interrupted = true
+            return buildResult()
+          }
 
           // Check if inventory is full
-          if (mineflayer.bot.inventory.emptySlotCount() === 0) {
+          if (mineflayer.bot.inventory?.emptySlotCount?.() === 0) {
             logger.log('Inventory is full, cannot collect more items.')
-            return collected
+            lastFailureReason = 'inventory_full'
+            return buildResult()
           }
         }
       }
       catch (err) {
-        if (localAbort.signal.aborted)
-          return collected
+        if (localAbort.signal.aborted || (err instanceof ActionError && err.code === 'INTERRUPTED')) {
+          interrupted = true
+          if (err instanceof ActionError && typeof err.context?.reason === 'string' && !interruptReason)
+            interruptReason = err.context.reason
+          return buildResult()
+        }
 
         logger.log(`Failed to collect ${blockType}: ${err}.`)
         if (isMessagable(err) && err.message.includes('Digging aborted')) {
+          lastFailureReason = 'break_failed'
           break
         }
 
         if (err instanceof ActionError && (err.code === 'CRAFTING_FAILED' || err.code === 'RESOURCE_MISSING')) {
-          // Don't get stuck in retry loop
+          lastFailureReason = err.code.toLowerCase()
+          if (acquired > 0)
+            return buildResult()
+          // Don't get stuck in retry loop when nothing was gathered yet.
           throw err
         }
 
-        if (err instanceof ActionError && err.code === 'INTERRUPTED')
-          return collected
+        lastFailureReason = 'break_failed'
         failures++
       }
     }
 
-    logger.log(`Collected ${collected} ${blockType}(s).`)
-    return collected
+    if (localAbort.signal.aborted)
+      interrupted = true
+
+    const result = buildResult()
+    logger.log(`Collected ${result.acquired} ${blockType} item(s) from ${result.broken} broken block(s).`)
+    return result
   }
   finally {
-    mineflayer.off?.('interrupt', onInterrupt)
-    externalSignal?.removeEventListener('abort', onInterrupt)
+    mineflayer.off?.('interrupt', recordInterrupt)
+    externalSignal?.removeEventListener('abort', onAbort)
   }
-}
-
-// Helper function to mine a block and collect drops
-async function mineAndCollect(mineflayer: Mineflayer, block: Block, signal: AbortSignal): Promise<boolean> {
-  if (signal.aborted)
-    return false
-  // Break the block
-  await breakBlockAt(mineflayer, block.position.x, block.position.y, block.position.z, { signal })
-  if (signal.aborted)
-    return false
-  // Use your existing function to pick up nearby items
-  return pickupNearbyItems(mineflayer, 5, { signal })
 }
 
 // Function to find connected blocks (vein mining)

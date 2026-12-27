@@ -310,6 +310,42 @@ export function getItemCount(mineflayer: Mineflayer, itemName: string): number {
 }
 
 /**
+ * Counts exact inventory item stacks matching any name in `allowedNames`.
+ */
+export function getItemCountsByNames(
+  mineflayer: Mineflayer,
+  allowedNames: ReadonlySet<string>,
+): Record<string, number> {
+  const counts: Record<string, number> = {}
+  const items = mineflayer.bot.inventory?.items?.() ?? []
+  for (const item of items) {
+    if (!allowedNames.has(item.name))
+      continue
+    counts[item.name] = (counts[item.name] ?? 0) + item.count
+  }
+  return counts
+}
+
+/**
+ * Computes positive inventory gains between two snapshots keyed by item name.
+ */
+export function computeAcquiredItemsDelta(
+  before: Record<string, number>,
+  after: Record<string, number>,
+): { acquired: number, acquiredByItem: Record<string, number> } {
+  const acquiredByItem: Record<string, number> = {}
+  let acquired = 0
+  for (const [name, afterCount] of Object.entries(after)) {
+    const gained = afterCount - (before[name] ?? 0)
+    if (gained > 0) {
+      acquiredByItem[name] = gained
+      acquired += gained
+    }
+  }
+  return { acquired, acquiredByItem }
+}
+
+/**
  * Organize the bot's inventory.
  * @param mineflayer The mineflayer instance.
  */

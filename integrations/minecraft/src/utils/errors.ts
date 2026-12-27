@@ -3,6 +3,7 @@ export type ActionErrorCode
     | 'CRAFTING_FAILED'
     | 'NAVIGATION_FAILED'
     | 'INTERRUPTED'
+    | 'DELIVERY_UNCONFIRMED'
     | 'INVENTORY_FULL'
     | 'UNKNOWN'
     | 'TARGET_NOT_FOUND'
