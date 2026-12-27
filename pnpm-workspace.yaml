@@ -72,6 +72,12 @@ overrides:
   # catalog katex, so display and speech use one version. Remove when both declare the catalog version.
   micromark-extension-math>katex: 'catalog:'
   rehype-katex>katex: 'catalog:'
+  # NOTICE:
+  # mineflayer 4.39.1 compares the server version against '26.1', which only minecraft-data 3.120.0 knows.
+  # prismarine-registry and the mineflayer plugins resolved 3.102.3, so the bot failed with "Do not have data for 26.1".
+  # Source: node_modules/mineflayer/lib/loader.js (latestSupportedVersion check).
+  # Remove when the catalog and all prismarine packages resolve one minecraft-data version.
+  minecraft-data@^3: 3.120.0
   safe-buffer: npm:@nolyfill/safe-buffer@^1.0.44
   safer-buffer: npm:@nolyfill/safer-buffer@^1.0.44
   side-channel: npm:@nolyfill/side-channel@^1.0.44
@@ -367,7 +373,7 @@ catalog:
   mediabunny: ^1.66.8
   meta-png: ^1.0.6
   mhchemparser: ^4.2.1
-  minecraft-data: 3.102.3
+  minecraft-data: 3.120.0
   mineflayer: ^4.39.1
   mineflayer-armor-manager: ^2.0.1
   mineflayer-auto-eat: ^5.0.3

@@ -24,7 +24,7 @@ export function FollowCommand(options?: { rangeGoal: number }): MineflayerPlugin
       function stopFollow(): void {
         state.following = undefined
         logger.log('Stopping follow')
-        bot.bot.pathfinder.stop()
+        bot.bot.pathfinder.setGoal(null)
       }
 
       function followPlayer(): void {

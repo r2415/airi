@@ -6,7 +6,7 @@ const mocks = vi.hoisted(() => ({
   goalFollow: vi.fn(function MockGoalFollow(this: Record<string, unknown>, entity: unknown, distance: number) {
     this.kind = 'follow'
     this.entity = entity
-    this.distance = distance
+    this.rangeSq = distance ** 2
   }),
   movements: vi.fn(function MockMovements(this: { bot: unknown }, bot: unknown) {
     this.bot = bot
@@ -40,7 +40,10 @@ function createLogger() {
 
 function createMockBot() {
   const setMovements = vi.fn()
-  const setGoal = vi.fn()
+  let currentGoal: unknown = null
+  const setGoal = vi.fn((goal: unknown) => {
+    currentGoal = goal
+  })
   const stop = vi.fn()
   const selfPosition = {
     distanceTo: vi.fn(() => 4),
@@ -57,6 +60,7 @@ function createMockBot() {
       isRaining: false,
       players: {} as Record<string, { entity?: any }>,
       pathfinder: {
+        get goal() { return currentGoal },
         setMovements,
         setGoal,
         stop,
@@ -109,11 +113,36 @@ describe('reflexRuntime auto-follow visibility reconciliation', () => {
     })
   })
 
+  it('keeps following through alert mode until a reflex needs movement', () => {
+    const runtime = new ReflexRuntime({ logger: createLogger() })
+    const { bot, setGoal } = createMockBot()
+    bot.bot.players.Alex = { entity: { position: { x: 3, y: 64, z: 2 } } }
+    runtime.setActiveBot(bot)
+    runtime.setAutoFollowTarget('Alex', 2)
+    runtime.transitionMode('alert', bot)
+    expect(setGoal).toHaveBeenCalledTimes(1)
+    runtime.transitionMode('work', bot)
+    expect(setGoal).toHaveBeenLastCalledWith(null)
+  })
+
+  it('keeps a new route when an earlier follow ends', () => {
+    const runtime = new ReflexRuntime({ logger: createLogger() })
+    const { bot, setGoal, stop } = createMockBot()
+    bot.bot.players.Alex = { entity: { position: { x: 3, y: 64, z: 2 } } }
+    runtime.setActiveBot(bot)
+    runtime.setAutoFollowTarget('Alex', 2)
+    const other = { kind: 'near' }
+    setGoal(other)
+    runtime.clearAutoFollowTarget(bot)
+    expect(stop).not.toHaveBeenCalled()
+    expect(setGoal).toHaveBeenLastCalledWith(other)
+  })
+
   it('stops follow when target becomes invisible after follow is active', () => {
     const runtime = new ReflexRuntime({
       logger: createLogger(),
     })
-    const { bot, stop } = createMockBot()
+    const { bot, stop, setGoal } = createMockBot()
 
     bot.bot.players.Alex = {
       entity: {
@@ -135,7 +164,8 @@ describe('reflexRuntime auto-follow visibility reconciliation', () => {
     delete bot.bot.players.Alex
     runtime.tick(bot, 0)
 
-    expect(stop).toHaveBeenCalled()
+    expect(stop).not.toHaveBeenCalled()
+    expect(setGoal).toHaveBeenLastCalledWith(null)
     expect(runtime.getContext().getSnapshot().autonomy).toMatchObject({
       followActive: false,
       followLastError: 'Player [Alex] is not currently visible',
@@ -214,5 +244,153 @@ describe('reflexRuntime async behavior slot locking', () => {
     vi.advanceTimersByTime(100)
     runtime.tick(bot, 0)
     expect(preemptorRun).toHaveBeenCalledTimes(1)
+  })
+
+  it('lets canPreempt escape preempt a running async reflex and ignores late rejection', async () => {
+    const runtime = new ReflexRuntime({ logger: createLogger() })
+    const { bot, setGoal } = createMockBot()
+    const deactivateItem = vi.fn()
+    const stopDigging = vi.fn()
+    const pvpStop = vi.fn()
+    bot.bot.deactivateItem = deactivateItem
+    bot.bot.stopDigging = stopDigging
+    bot.bot.pvp = { stop: pvpStop }
+    bot.bot.clearControlStates = vi.fn()
+    bot.emit = vi.fn()
+
+    let rejectEat: (err: Error) => void = () => {}
+    let resolveEscape: () => void = () => {}
+    let eatReleasedEngaged = false
+    let hazardActive = false
+
+    runtime.registerBehavior({
+      id: 'auto-eat',
+      modes: ['idle', 'social', 'work', 'wander', 'alert'],
+      when: () => true,
+      score: () => 1000,
+      run: async (api) => {
+        api.context.updateAutonomy({ reflexEngaged: true })
+        try {
+          await new Promise<void>((_resolve, reject) => {
+            rejectEat = reject
+          })
+        }
+        finally {
+          if (api.execution?.isCurrent()) {
+            eatReleasedEngaged = true
+            api.context.updateAutonomy({ reflexEngaged: false })
+          }
+        }
+      },
+    })
+
+    runtime.registerBehavior({
+      id: 'escape-hazard',
+      modes: ['idle', 'social', 'work', 'wander', 'alert'],
+      canPreempt: true,
+      when: () => hazardActive,
+      score: () => 2000,
+      run: async (api) => {
+        api.context.updateAutonomy({ reflexEngaged: true })
+        try {
+          await new Promise<void>((resolve) => {
+            resolveEscape = resolve
+          })
+        }
+        finally {
+          if (api.execution?.isCurrent()) {
+            api.context.updateAutonomy({ reflexEngaged: false })
+          }
+        }
+      },
+    })
+
+    runtime.setActiveBot(bot)
+    expect(runtime.tick(bot, 0)).toBe('auto-eat')
+    expect(runtime.getContext().autonomy().reflexEngaged).toBe(true)
+
+    hazardActive = true
+    expect(runtime.tickHazardFastPath(bot)).toBe('escape-hazard')
+    expect(runtime.getActiveBehaviorId()).toBe('escape-hazard')
+    expect(setGoal).toHaveBeenCalledWith(null)
+    expect(pvpStop).toHaveBeenCalledTimes(1)
+    expect(stopDigging).toHaveBeenCalledTimes(1)
+    expect(deactivateItem).toHaveBeenCalledTimes(1)
+    expect(bot.emit).toHaveBeenCalledWith('interrupt')
+
+    rejectEat(new Error('consume cancelled'))
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(eatReleasedEngaged).toBe(false)
+    expect(runtime.getActiveBehaviorId()).toBe('escape-hazard')
+    expect(runtime.getContext().autonomy().reflexEngaged).toBe(true)
+
+    resolveEscape()
+    await Promise.resolve()
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(runtime.getActiveBehaviorId()).toBeNull()
+    expect(runtime.getContext().autonomy().reflexEngaged).toBe(false)
+  })
+
+  it('does not let normal defend preempt a running auto-eat reflex', () => {
+    const runtime = new ReflexRuntime({ logger: createLogger() })
+    const { bot } = createMockBot()
+    const defendRun = vi.fn()
+
+    runtime.registerBehavior({
+      id: 'auto-eat',
+      modes: ['idle', 'social', 'work', 'wander', 'alert'],
+      when: () => true,
+      score: () => 1000,
+      run: () => new Promise<void>(() => {}),
+    })
+    runtime.registerBehavior({
+      id: 'defend',
+      modes: ['idle', 'social', 'work', 'wander', 'alert'],
+      when: () => true,
+      score: () => 900,
+      run: defendRun,
+    })
+
+    runtime.setActiveBot(bot)
+    expect(runtime.tick(bot, 0)).toBe('auto-eat')
+    expect(runtime.tick(bot, 0)).toBeNull()
+    expect(defendRun).not.toHaveBeenCalled()
+    expect(runtime.getActiveBehaviorId()).toBe('auto-eat')
+  })
+
+  it('isolates active behavior runs across separate ReflexRuntime instances', () => {
+    const runtimeA = new ReflexRuntime({ logger: createLogger() })
+    const runtimeB = new ReflexRuntime({ logger: createLogger() })
+    const botA = createMockBot().bot
+    const botB = createMockBot().bot
+
+    const runA = vi.fn(() => new Promise<void>(() => {}))
+    const runB = vi.fn(() => new Promise<void>(() => {}))
+
+    runtimeA.registerBehavior({
+      id: 'escape-hazard',
+      modes: ['idle', 'social', 'work', 'wander', 'alert'],
+      canPreempt: true,
+      when: () => true,
+      score: () => 2000,
+      run: runA,
+    })
+    runtimeB.registerBehavior({
+      id: 'escape-hazard',
+      modes: ['idle', 'social', 'work', 'wander', 'alert'],
+      canPreempt: true,
+      when: () => true,
+      score: () => 2000,
+      run: runB,
+    })
+
+    expect(runtimeA.tickHazardFastPath(botA)).toBe('escape-hazard')
+    expect(runtimeB.tickHazardFastPath(botB)).toBe('escape-hazard')
+    expect(runA).toHaveBeenCalledTimes(1)
+    expect(runB).toHaveBeenCalledTimes(1)
   })
 })

@@ -329,6 +329,7 @@ export class Brain {
   private errorBurstGuardSuppressUntilTurnId = 0
   private consecutiveDecisionFailures = 0
   private unsubscribeEventBus: (() => void) | null = null
+  private unsubscribeReflexEngaged: (() => void) | null = null
   private onActionCompleted: ((...args: any[]) => void) | null = null
   private onActionFailed: ((...args: any[]) => void) | null = null
 
@@ -413,6 +414,12 @@ export class Brain {
     }
     this.deps.taskExecutor.on('action:failed', this.onActionFailed)
 
+    this.unsubscribeReflexEngaged = this.deps.reflexManager.onReflexEngagedChange?.((engaged, reason = 'normal') => {
+      if (!engaged && reason === 'normal') {
+        this.maybeStartControlActionWorker()
+      }
+    }) ?? null
+
     this.deps.logger.log('INFO', 'Brain: Online.')
 
     this.deps.minecraftContextService.bindBot(bot)
@@ -423,6 +430,10 @@ export class Brain {
     if (this.unsubscribeEventBus) {
       this.unsubscribeEventBus()
       this.unsubscribeEventBus = null
+    }
+    if (this.unsubscribeReflexEngaged) {
+      this.unsubscribeReflexEngaged()
+      this.unsubscribeReflexEngaged = null
     }
     if (this.onActionCompleted) {
       this.deps.taskExecutor.off('action:completed', this.onActionCompleted)
@@ -490,6 +501,8 @@ export class Brain {
     this.paused = paused
     if (paused)
       this.cancelInFlightLlm('Brain paused')
+    else
+      this.maybeStartControlActionWorker()
     return this.paused
   }
 
@@ -1212,8 +1225,34 @@ export class Brain {
     }
   }
 
+  private isReflexEngaged(): boolean {
+    if (typeof this.deps.reflexManager.isReflexEngaged === 'function')
+      return this.deps.reflexManager.isReflexEngaged()
+    return Boolean(this.deps.reflexManager.getContextSnapshot().autonomy?.reflexEngaged)
+  }
+
+  private isBotDisconnected(): boolean {
+    return Boolean(this.deps.reflexManager.isDisconnected?.())
+  }
+
+  private canRunControlActions(bot?: MineflayerWithAgents | null): boolean {
+    return Boolean(bot ?? this.runtimeMineflayer)
+      && !this.paused
+      && !this.givenUp
+      && !this.isReflexEngaged()
+      && !this.isBotDisconnected()
+  }
+
+  private maybeStartControlActionWorker(): void {
+    if (this.pendingControlActions.length === 0 || !this.runtimeMineflayer)
+      return
+    if (!this.canRunControlActions(this.runtimeMineflayer))
+      return
+    this.startControlActionWorker(this.runtimeMineflayer)
+  }
+
   private startControlActionWorker(bot: MineflayerWithAgents): void {
-    if (this.isActionWorkerRunning)
+    if (this.isActionWorkerRunning || !this.canRunControlActions(bot))
       return
 
     this.isActionWorkerRunning = true
@@ -1225,6 +1264,9 @@ export class Brain {
   private async runControlActionWorker(bot: MineflayerWithAgents): Promise<void> {
     try {
       while (this.pendingControlActions.length > 0) {
+        if (!this.canRunControlActions(bot))
+          break
+
         const entry = this.pendingControlActions.shift()!
         entry.state = 'executing'
         entry.startedAt = Date.now()
@@ -1401,9 +1443,7 @@ export class Brain {
     }
     finally {
       this.isActionWorkerRunning = false
-      if (this.pendingControlActions.length > 0 && this.runtimeMineflayer) {
-        this.startControlActionWorker(this.runtimeMineflayer)
-      }
+      this.maybeStartControlActionWorker()
     }
   }
 

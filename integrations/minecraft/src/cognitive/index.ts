@@ -91,10 +91,6 @@ export function CognitiveEngine(options: CognitiveEngineOptions): MineflayerPlug
         // Initialize perception pipeline (raw events + detectors)
         perceptionPipeline.init(botWithAgents)
 
-        bot.onTick('tick', () => {
-          // Empty listener
-        })
-
         // NOTICE: EventBus trace forwarding disabled - trace logs removed to reduce noise
         // All events from EventBus were being forwarded to DebugService as trace events,
         // causing thousands of 'raw:sighted:entity_moved' entries in the logs.

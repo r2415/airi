@@ -11,9 +11,10 @@ import { computed, effect, signal } from 'alien-signals'
 import { DebugService } from '../../debug'
 import { autoEatBehavior } from './behaviors/auto-eat'
 import { defendBehavior } from './behaviors/defend'
-import { escapeHazardBehavior } from './behaviors/escape-hazard'
-import { idleGazeBehavior } from './behaviors/idle-gaze'
+import { escapeHazardBehavior, isInHazard } from './behaviors/escape-hazard'
 import { ReflexRuntime } from './runtime'
+
+export type ReflexEngagedChangeReason = 'normal' | 'disconnected' | 'destroyed'
 
 /**
  * Whether a perception signal should wake the conscious brain.
@@ -41,9 +42,29 @@ export class ReflexManager {
   private readonly runtime: ReflexRuntime
   private unsubscribe: (() => void) | null = null
   private unsubscribeTaskExecutor: (() => void) | null = null
+  private unsubscribeBotListeners: (() => void) | null = null
+  private readonly reflexEngagedListeners = new Set<(engaged: boolean, reason: ReflexEngagedChangeReason) => void>()
+  private invalidationReason: ReflexEngagedChangeReason = 'normal'
+  private lastReflexEngaged = false
   private readonly botSignal = signal<MineflayerWithAgents | null>(null)
   private readonly inFlightActionsCount = signal(0)
   private readonly isWorking = computed(() => this.inFlightActionsCount() > 0)
+  private readonly physicsTickHandler = () => {
+    if (!this.bot)
+      return
+    this.runtime.tickHazardFastPath(this.bot)
+    // Emit transitions when a transient hazard cleared between physics ticks without starting an escape run.
+    this.syncReflexEngagedState()
+  }
+
+  private readonly disconnectHandler = () => {
+    this.invalidationReason = 'disconnected'
+    this.runtime.invalidateAllRuns('disconnected')
+    this.syncReflexEngagedState()
+    this.detachListeners()
+    this.botSignal(null)
+    this.bot = null
+  }
 
   constructor(
     private readonly deps: {
@@ -59,7 +80,6 @@ export class ReflexManager {
     this.runtime.registerBehavior(escapeHazardBehavior)
     this.runtime.registerBehavior(defendBehavior)
     this.runtime.registerBehavior(autoEatBehavior)
-    this.runtime.registerBehavior(idleGazeBehavior)
 
     effect(() => {
       const bot = this.botSignal()
@@ -73,17 +93,24 @@ export class ReflexManager {
       if (!this.botSignal())
         return
 
+      const snapshot = this.runtime.getContext().getSnapshot()
+      this.syncReflexEngagedState()
+
       DebugService.getInstance().emitReflexState({
         mode: this.runtime.getMode(),
         activeBehaviorId: this.runtime.getActiveBehaviorId(),
-        context: this.runtime.getContext().getSnapshot(),
+        context: snapshot,
       })
     })
   }
 
   public init(bot: MineflayerWithAgents): void {
+    this.detachListeners()
+
+    this.invalidationReason = 'normal'
     this.bot = bot
     this.botSignal(bot)
+    this.lastReflexEngaged = this.runtime.getContext().autonomy().reflexEngaged
     this.runtime.setActiveBot(bot)
     // Subscribe to all signals produced by the perception rules
     this.unsubscribe = this.deps.eventBus.subscribe('signal:*', (event) => {
@@ -100,23 +127,57 @@ export class ReflexManager {
 
     this.deps.taskExecutor.on('action:started', onStarted)
     this.deps.taskExecutor.on('action:completed', onEnded)
+    this.deps.taskExecutor.on('action:cancelled', onEnded)
     this.deps.taskExecutor.on('action:failed', onEnded)
 
     this.unsubscribeTaskExecutor = () => {
-      // Node's EventEmitter supports off() but we keep a fallback for compatibility.
-      ; (this.deps.taskExecutor as any).off?.('action:started', onStarted)
-      ; (this.deps.taskExecutor as any).off?.('action:completed', onEnded)
-      ; (this.deps.taskExecutor as any).off?.('action:failed', onEnded)
-      ; (this.deps.taskExecutor as any).removeListener?.('action:started', onStarted)
-      ; (this.deps.taskExecutor as any).removeListener?.('action:completed', onEnded)
-      ; (this.deps.taskExecutor as any).removeListener?.('action:failed', onEnded)
+      this.deps.taskExecutor.off('action:started', onStarted)
+      this.deps.taskExecutor.off('action:completed', onEnded)
+      this.deps.taskExecutor.off('action:cancelled', onEnded)
+      this.deps.taskExecutor.off('action:failed', onEnded)
+    }
+
+    const rawBot = bot.bot as {
+      on?: (event: string, listener: (...args: unknown[]) => void) => void
+      once?: (event: string, listener: (...args: unknown[]) => void) => void
+      off?: (event: string, listener: (...args: unknown[]) => void) => void
+      removeListener?: (event: string, listener: (...args: unknown[]) => void) => void
+    }
+    rawBot.on?.('physicsTick', this.physicsTickHandler)
+    rawBot.once?.('end', this.disconnectHandler)
+    this.unsubscribeBotListeners = () => {
+      if (typeof rawBot.off === 'function') {
+        rawBot.off('physicsTick', this.physicsTickHandler)
+        rawBot.off('end', this.disconnectHandler)
+      }
+      else {
+        rawBot.removeListener?.('physicsTick', this.physicsTickHandler)
+        rawBot.removeListener?.('end', this.disconnectHandler)
+      }
     }
   }
 
   public destroy(): void {
+    this.invalidationReason = 'destroyed'
+    this.runtime.invalidateAllRuns('destroyed')
+    this.syncReflexEngagedState()
     if (this.bot)
       this.runtime.transitionMode('idle', this.bot)
 
+    this.detachListeners()
+    this.reflexEngagedListeners.clear()
+    this.lastReflexEngaged = false
+    this.inFlightActionsCount(0)
+    this.runtime.setActiveBot(null)
+    this.botSignal(null)
+    this.bot = null
+  }
+
+  private detachListeners(): void {
+    if (this.unsubscribeBotListeners) {
+      this.unsubscribeBotListeners()
+      this.unsubscribeBotListeners = null
+    }
     if (this.unsubscribe) {
       this.unsubscribe()
       this.unsubscribe = null
@@ -125,10 +186,48 @@ export class ReflexManager {
       this.unsubscribeTaskExecutor()
       this.unsubscribeTaskExecutor = null
     }
-    this.inFlightActionsCount(0)
-    this.runtime.setActiveBot(null)
-    this.botSignal(null)
-    this.bot = null
+  }
+
+  public isDisconnected(): boolean {
+    return this.invalidationReason !== 'normal'
+  }
+
+  private computeEffectiveReflexEngaged(): boolean {
+    if (this.runtime.getContext().autonomy().reflexEngaged)
+      return true
+    if (this.isDisconnected() || !this.bot)
+      return false
+    return isInHazard(this.bot.bot as Parameters<typeof isInHazard>[0])
+  }
+
+  private syncReflexEngagedState(): void {
+    const engaged = this.computeEffectiveReflexEngaged()
+    if (engaged === this.lastReflexEngaged)
+      return
+    this.lastReflexEngaged = engaged
+    const reason = this.invalidationReason
+    for (const listener of this.reflexEngagedListeners) {
+      listener(engaged, reason)
+    }
+  }
+
+  public isReflexEngaged(): boolean {
+    const engaged = this.computeEffectiveReflexEngaged()
+    // Latch hazard-driven holds so the next physicsTick emits (false, 'normal') if danger clears between ticks.
+    if (engaged)
+      this.lastReflexEngaged = true
+    return engaged
+  }
+
+  public onReflexEngagedChange(listener: (engaged: boolean, reason: ReflexEngagedChangeReason) => void): () => void {
+    this.reflexEngagedListeners.add(listener)
+    return () => {
+      this.reflexEngagedListeners.delete(listener)
+    }
+  }
+
+  public getActiveBehaviorId(): string | null {
+    return this.runtime.getActiveBehaviorId()
   }
 
   public getContextSnapshot(): ReflexContextState {

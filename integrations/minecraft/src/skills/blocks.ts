@@ -14,6 +14,10 @@ import { getNearestBlock } from './world'
 
 const { goals, Movements } = pathfinderModel
 
+export interface BreakBlockOptions {
+  signal?: AbortSignal
+}
+
 /**
  * Break a block at the specified position
  */
@@ -22,24 +26,48 @@ export async function breakBlockAt(
   x: number,
   y: number,
   z: number,
+  options?: BreakBlockOptions,
 ): Promise<boolean> {
   validatePosition(x, y, z)
 
-  const block = mineflayer.bot.blockAt(new Vec3(x, y, z))
-  if (isUnbreakableBlock(block))
-    return false
+  const externalSignal = options?.signal
+  const localAbort = new AbortController()
+  if (externalSignal?.aborted)
+    localAbort.abort()
 
-  if (mineflayer.allowCheats) {
-    return breakWithCheats(mineflayer, x, y, z)
+  const onInterrupt = () => {
+    localAbort.abort()
   }
 
-  await moveIntoRange(mineflayer, block)
+  mineflayer.once?.('interrupt', onInterrupt)
+  externalSignal?.addEventListener('abort', onInterrupt, { once: true })
 
-  if (mineflayer.isCreative) {
-    return breakInCreative(mineflayer, block, x, y, z)
+  try {
+    if (localAbort.signal.aborted)
+      return false
+
+    const block = mineflayer.bot.blockAt(new Vec3(x, y, z))
+    if (isUnbreakableBlock(block))
+      return false
+
+    if (mineflayer.allowCheats) {
+      return await breakWithCheats(mineflayer, x, y, z)
+    }
+
+    const reached = await moveIntoRange(mineflayer, block, localAbort.signal)
+    if (!reached || localAbort.signal.aborted)
+      return false
+
+    if (mineflayer.isCreative) {
+      return await breakInCreative(mineflayer, block, x, y, z, localAbort.signal)
+    }
+
+    return await breakInSurvival(mineflayer, block, x, y, z, localAbort.signal)
   }
-
-  return breakInSurvival(mineflayer, block, x, y, z)
+  finally {
+    mineflayer.off?.('interrupt', onInterrupt)
+    externalSignal?.removeEventListener('abort', onInterrupt)
+  }
 }
 
 function validatePosition(x: number, y: number, z: number) {
@@ -58,25 +86,55 @@ async function breakWithCheats(mineflayer: Mineflayer, x: number, y: number, z: 
   return true
 }
 
-async function moveIntoRange(mineflayer: Mineflayer, block: any) {
+async function moveIntoRange(mineflayer: Mineflayer, block: any, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted)
+    return false
+
   if (mineflayer.bot.entity.position.distanceTo(block.position) > 4.5) {
     const pos = block.position
     const movements = new Movements(mineflayer.bot)
     movements.allowParkour = false
     movements.allowSprinting = false
     mineflayer.bot.pathfinder.setMovements(movements)
-    await patchedGoto(mineflayer.bot, new goals.GoalNear(pos.x, pos.y, pos.z, 4))
+    const navResult = await patchedGoto(mineflayer.bot, new goals.GoalNear(pos.x, pos.y, pos.z, 4))
+    if (signal?.aborted || (!navResult.ok && navResult.reason === 'interrupted'))
+      return false
   }
+
+  return !signal?.aborted
 }
 
-async function breakInCreative(mineflayer: Mineflayer, block: any, x: number, y: number, z: number): Promise<boolean> {
+async function breakInCreative(
+  mineflayer: Mineflayer,
+  block: any,
+  x: number,
+  y: number,
+  z: number,
+  signal: AbortSignal,
+): Promise<boolean> {
+  if (signal.aborted)
+    return false
   await mineflayer.bot.dig(block, true)
+  if (signal.aborted)
+    return false
   log(mineflayer, `Broke ${block.name} at x:${x.toFixed(1)}, y:${y.toFixed(1)}, z:${z.toFixed(1)}.`)
   return true
 }
 
-async function breakInSurvival(mineflayer: Mineflayer, block: any, x: number, y: number, z: number): Promise<boolean> {
+async function breakInSurvival(
+  mineflayer: Mineflayer,
+  block: any,
+  x: number,
+  y: number,
+  z: number,
+  signal: AbortSignal,
+): Promise<boolean> {
+  if (signal.aborted)
+    return false
+
   await mineflayer.bot.tool.equipForBlock(block)
+  if (signal.aborted)
+    return false
 
   const itemId = mineflayer.bot.heldItem?.type
   if (!block.canHarvest(itemId)) {
@@ -84,7 +142,11 @@ async function breakInSurvival(mineflayer: Mineflayer, block: any, x: number, y:
     return false
   }
 
+  if (signal.aborted)
+    return false
   await mineflayer.bot.dig(block, true)
+  if (signal.aborted)
+    return false
   log(mineflayer, `Broke ${block.name} at x:${x.toFixed(1)}, y:${y.toFixed(1)}, z:${z.toFixed(1)}.`)
   return true
 }

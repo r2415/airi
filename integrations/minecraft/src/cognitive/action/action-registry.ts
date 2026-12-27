@@ -1,4 +1,4 @@
-import type { Action } from '../../libs/mineflayer'
+import type { Action, ActionExecutionContext } from '../../libs/mineflayer'
 import type { Mineflayer } from '../../libs/mineflayer/core'
 
 import { actionsList } from './llm-actions'
@@ -32,7 +32,10 @@ export class ActionRegistry {
   /**
    * Perform an action by name
    */
-  public async performAction(step: { description?: string, tool: string, params: any }): Promise<unknown> {
+  public async performAction(
+    step: { description?: string, tool: string, params: any },
+    context?: ActionExecutionContext,
+  ): Promise<unknown> {
     if (!this.mineflayer) {
       throw new Error('Mineflayer instance not set in ActionRegistry')
     }
@@ -42,7 +45,7 @@ export class ActionRegistry {
       throw new Error(`Unknown action: ${step.tool}`)
     }
 
-    const actionFn = action.perform(this.mineflayer)
+    const actionFn = action.perform(this.mineflayer, context)
     const { schema } = action
     const parsedParams = schema.parse(step.params || {})
 

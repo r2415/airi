@@ -4,6 +4,10 @@ import type { Mineflayer } from './core'
 
 type ActionResult = unknown | Promise<unknown>
 
+export interface ActionExecutionContext {
+  signal?: AbortSignal
+}
+
 export interface Action {
   readonly name: string
   readonly description: string
@@ -11,5 +15,5 @@ export interface Action {
   readonly readonly?: boolean
   readonly followControl?: 'pause' | 'detach'
   readonly execution?: 'sync' | 'async'
-  readonly perform: (mineflayer: Mineflayer) => (...args: any[]) => ActionResult
+  readonly perform: (mineflayer: Mineflayer, context?: ActionExecutionContext) => (...args: any[]) => ActionResult
 }

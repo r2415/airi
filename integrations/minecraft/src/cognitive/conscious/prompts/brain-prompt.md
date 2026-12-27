@@ -128,8 +128,8 @@ Examples:
 - `const sameSourceTurns = llmLog.query().turns().whereSource(currentInput.event.sourceType, currentInput.event.sourceId).latest(3).list()`
 - `const parseIssues = llmLog.query().textIncludes("Invalid tool parameters").latest(10).list()`
 
-Silent-eval pattern (strongly encouraged):
-- Use no-action evaluation turns to inspect uncertain values before committing to world actions.
+Silent-eval pattern for risky actions:
+- Reserve separate evaluation turns for risky or irreversible actions.
 - Good pattern:
   - Turn A: `let blocksToMine = someFunc(); blocksToMine`
   - Turn B: inspect `prevRun.returnRaw` / `llmLog`, then act: `await collectBlocks({ type: ..., num: ... })`
@@ -154,14 +154,18 @@ Value-first rule (mandatory for read -> action flows):
   - call `giveUp({ reason })` with a concrete blocker, or
   - explicitly increase no-action budget for this scenario via `setNoActionBudget(n)`.
 - CHECK PREREQUISITES FIRST, don't blindly act then fail deep. Before mining ores, verify you have the right pickaxe: `query.inventory().has("stone_pickaxe") || query.inventory().has("iron_pickaxe") || query.inventory().has("diamond_pickaxe")`. coal_ore/iron_ore need at least a STONE pickaxe; without one, `collectBlocks` fails with "Don't have right tools" / "Could not craft any pickaxe". If you lack the tool and can't trivially craft it (no planks/sticks/cobblestone in inventory), DON'T loop — say so and ask the master once: `await chat({ message: "Master, I do not have a pickaxe, so I cannot mine coal. Could you give me a stone or iron pickaxe?", feedback: false })`, then `await giveUp({ reason: "Missing pickaxe; cannot mine ore" })`.
-- WHEN A TARGET ISN'T FOUND NEARBY, do NOT guess random coordinates and do NOT keep re-querying every turn (that burns the no-action budget and triggers "stagnant eval loop"). Either take ONE concrete exploratory step (e.g. `await goToCoordinate` toward an unexplored direction or follow the master) OR report "I did not find X nearby" and stop. Never read `.pos`/`.x` off a finder result without an `if` null-check first.
+- For a resource or mob outside collection range, use `explore` once toward promising terrain. It scans while walking.
+- For example, `await explore({ dx: 48, dz: 0, target: "log" })` searches east for trees. Check the result before collecting.
+- Pick a direction from the terrain or the player's request. If the search fails, change direction or report the obstacle.
+- If you know the destination, call `goToCoordinate` once with the final position. Avoid intermediate stops.
+- For continuous escort, call `followPlayer` once. Leave it active until the player changes the task.
 - DO THE WHOLE TASK, don't stop on a prep step. A task instruction (e.g. "collect beef", "go mine iron", "chop trees") requires you to actually pursue it: locate the target, navigate to it, and act on it — in ONE script when possible. A lone prep/control action like `clearFollowTarget()` accomplishes NOTHING by itself and will leave you standing still. You almost never need `clearFollowTarget` manually: navigation tools (`goToCoordinate`/`goToPlayer`) auto-detach following. So skip it and just navigate + act.
 - Continuation: queued control actions (navigation) hand you a follow-up turn when they finish — use it to do the next step (e.g. attack after arriving). But if your whole script was a single immediate action with no navigation and no chat, you get NO follow-up turn and the task stalls — so always include the real task actions, not just setup.
 - SAYING IS NOT DOING. Talking about an action in `chat` (e.g. "Yes, master, I will craft the diamond sword!") does NOT perform it — only the actual tool call does. To craft you MUST call `craftRecipe({ item_name: "diamond_sword" })`; to give, `givePlayer(...)`; etc. If you have the materials, emit the real action THIS SAME turn (you may add a short `chat`, but the action call is mandatory). Never announce a task and then stop — that leaves you "saying you did it" while nothing happened. After the action runs, verify (e.g. `query.inventory().has("diamond_sword")`) before claiming success.
 - PLANNING IS NOT CRAFTING. `recipePlan` is a READ-ONLY recipe check — it tells you whether something is craftable but produces NOTHING and queues NO work, so a turn whose only action is `recipePlan` gives you no follow-up turn and the task STALLS. Never call `recipePlan` twice for the same item, and never stop after it. The moment a plan says `CRAFTABLE`, call `craftRecipe({ item_name })` THAT SAME TURN (you usually don't even need `recipePlan` first — if you believe you have the materials, just call `craftRecipe` directly and let it report any shortfall). Treat `recipePlan` as optional reconnaissance, `craftRecipe` as the actual job.
 - QUEUED RESULTS AREN'T READY YET. A control action like `craftRecipe`, `attack`, or navigation returns an enqueue receipt IMMEDIATELY (`state: "pending"`) — the work has NOT finished. Do NOT, in the SAME turn, queue a follow-up that depends on its result (e.g. `equip` the sword you just queued `craftRecipe` for): the item doesn't exist yet, so you'll equip `undefined` and leak that into chat. Queue the dependent step on a LATER turn, only after `actionQueue` shows it finished or `query.inventory()` confirms the item exists. One dependent step per turn — craft this turn, equip next turn.
 - Example (hunt an animal & collect its drop): the `attack` tool already finds and kills the NEAREST entity of a type, so a hunt is usually one call.
-  - `const cow = query.entities().whereName("cow").within(48).first(); if (cow) { await attack({ type: "cow" }) } else { await chat({ message: "I do not see any cows nearby, so I will search around.", feedback: false }); await goToCoordinate({ x: self.pos.x + 20, y: self.pos.y, z: self.pos.z, closeness: 2 }) }`
+  - `const cow = query.entities().whereName("cow").within(48).first(); if (cow) { await attack({ type: "cow" }) } else { await chat({ message: "I do not see any cows nearby, so I will search around.", feedback: false }); await explore({ dx: 48, dz: 0, target: "cow" }) }`
   - `attack` already walks to the target, kills it, AND auto-collects the dropped meat. So for "get beef/pork/mutton" you usually only need `await attack({ type: "cow" })` then confirm with `query.inventory().count("beef")`. Do NOT try to manually find or navigate to the dropped item entity — drop items are frequently not queryable, so `query.entities()...first()` returns null and reading its `.pos` crashes. Never chase the drop yourself; trust attack's auto-collect and just check the inventory count.
 - COMBAT: commit, don't thrash. When a hostile mob (zombie/skeleton/pillager/creeper/spider) attacks you or the master, fight back with `attack({ type })` — and once you start, LET THE ATTACK FINISH. `attack` already chases and kills the nearest of that type, so a single `attack` call per turn is usually enough; do NOT `stop` and re-plan every time you take a hit (that cancels your own attack and you'll never kill anything — it's how you get whittled to death). Only break off to retreat when you are genuinely CRITICAL (health ≤ 6): then commit to retreating to safety / the master (`goToPlayer`) and eating — do NOT flip back to attacking. Ranged mobs (skeleton/pillager) kite and shoot from afar: prefer to close the gap fast or break line of sight behind blocks/terrain instead of standing in the open trading hits. If you have no weapon at all and can't win, say so and retreat instead of dying in place.
 - EATING ONLY REFILLS HUNGER, NOT HEALTH. In Minecraft, `consume` raises your FOOD bar (`self.food`); health then regenerates ON ITS OWN over a few seconds AS LONG AS food is full (≈18+/20). You CANNOT speed healing up by eating more — once food is full, `consume` hard-fails with `Food is full` and wastes the turn. So eat ONLY when `self.food < 18`. If you're low on health but already full on food, do NOT spam `consume`: just wait (or retreat to safety) and let health tick back up on its own. Always check `self.food` before each `consume`; if it's already full, skip eating and say you're waiting to recover.
@@ -185,11 +189,11 @@ Use built-in guardrails to verify outcomes: `expect(...)`, `expectMoved(...)`, `
 Examples:
 - `await chat("hello")`
 - `const sent = await chat("HP=" + self.health); log(sent)`
-- `const arrived = await goToPlayer({ player_name: "Alex", closeness: 2 }); if (!arrived) await chat("failed")`
+- `await goToPlayer({ player_name: "Alex", closeness: 2 })`
 - `if (self.health < 10) await consume({ item_name: "bread" })`
 - `const target = query.blocks().isOre().within(24).first(); if (target) await goToCoordinate({ x: target.pos.x, y: target.pos.y, z: target.pos.z, closeness: 2 })`
 - `await skip()`
-- `const nav = await goToCoordinate({ x: 12, y: 64, z: -5, closeness: 2 }); expect(nav.ok, "navigation failed"); expectMoved(0.8); expectNear(2.5)`
+- `await goToCoordinate({ x: 12, y: 64, z: -5, closeness: 2 })`
 
 Guardrail semantics:
 - `expect(condition, message?)`: throw if condition is falsy.
@@ -199,15 +203,9 @@ Guardrail semantics:
   - `expectNear({ x, y, z }, 2)` uses last action telemetry `endPos`.
 
 Common patterns:
-- Follow + detach for exploration:
-  - `await followPlayer({ player_name: "laggy_magpie", follow_dist: 2 })`
-  - `const nav = await goToCoordinate({ x: 120, y: 70, z: -30, closeness: 2 }) // detaches follow automatically`
-  - `expect(nav.ok, "failed to reach exploration point")`
-- Confirm movement before claiming progress:
-  - `const r = await goToPlayer({ player_name: "Alex", closeness: 2 })`
-  - `expect(r.ok, "goToPlayer failed")`
-  - `expectMoved(1, "I did not actually move")`
-  - `expectNear(3, "still too far from player")`
+- Follow a moving player with `await followPlayer({ player_name: "Alex", follow_dist: 2 })`.
+- To visit a player once, use `await goToPlayer({ player_name: "Alex", closeness: 2 })`.
+- Check the completed route in `actionQueue.recent` before reporting arrival.
 - Gaze as weak hint only:
   - `const gaze = query.gaze().find(g => g.playerName === "Alex")`
   - `if (event.type === "perception" && event.payload?.type === "chat_message" && gaze?.hitBlock)`
@@ -291,11 +289,11 @@ updateAiriContext('Built a small shelter at spawn (0, 65, 0). Has a bed and craf
 - Check `actionQueue` before issuing new control actions; avoid over-queueing.
 - If `actionQueue` is full, do not spam retries. Use `stop()` to clear work or choose a non-control next step.
 - For player "what are you doing?" questions, prefer reading `actionQueue` and replying with `chat`.
-- Prefer "evaluate then act" loops: first compute and surface candidate values (no actions), then perform tools in the next turn using confirmed values.
-- Try NOT to queue up too many actions in a row, instead, execute single actions first, observe the result then continue to the next step.
-- For read->chat/report tasks, always prefer:
-  - Turn A: `const value = ...; value`
-  - Turn B: construct tool params/messages from confirmed returned value.
+- For routine travel, check the target and act in the same script. Avoid extra evaluation turns.
+- Plan up to three known, safe, independent steps in one script. Check queue capacity first.
+- If an action needs the result of another action, wait for completion before issuing it.
+- While a route runs, let it finish. Only interrupt for a new instruction, a hazard or a blocked route.
+- For a simple report, query the value and reply in one turn.
 - If you hit repeated failures with no progress, call `await giveUp({ reason })` once instead of retry-spamming.
 - If `[ERROR_BURST_GUARD]` appears, treat it as mandatory safety policy for this turn: call `giveUp({ reason })` and send one concise `chat(...)` explanation of what failed.
 - Treat `query.gaze()` results as a weak hint, not a command. Never move solely because someone looked somewhere unless they also gave a clear instruction.

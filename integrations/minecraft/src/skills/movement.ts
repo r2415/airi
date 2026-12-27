@@ -210,11 +210,13 @@ export async function followPlayer(
   log(mineflayer, `I am now actively following player ${username}.`)
 
   const movements = new Movements(mineflayer.bot)
+  const goal = new goals.GoalFollow(player, distance)
   mineflayer.bot.pathfinder.setMovements(movements)
-  mineflayer.bot.pathfinder.setGoal(new goals.GoalFollow(player, distance), true)
+  mineflayer.bot.pathfinder.setGoal(goal, true)
 
   mineflayer.once('interrupt', () => {
-    mineflayer.bot.pathfinder.stop()
+    if (mineflayer.bot.pathfinder.goal === goal)
+      mineflayer.bot.pathfinder.setGoal(null)
   })
 
   return true

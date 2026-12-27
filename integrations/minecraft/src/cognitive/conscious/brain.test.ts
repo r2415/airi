@@ -1,10 +1,13 @@
 import type { MineflayerWithAgents } from '../types'
 
+import { EventEmitter } from 'node:events'
+
 import { describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 
 import { config } from '../../composables/config'
 import { ActionError } from '../../utils/errors'
+import { ReflexManager } from '../reflex/reflex-manager'
 import { Brain } from './brain'
 
 function createReflexSnapshot() {
@@ -897,5 +900,263 @@ describe('brain control action queue', () => {
         && event?.payload?.action?.tool === 'goToPlayer'
     })
     expect(goToPlayerFailure).toBeUndefined()
+  })
+
+  it('holds queued control actions while reflexEngaged is true and resumes once released', async () => {
+    const deps: any = createDeps('await skip()')
+    const engagedListeners = new Set<(engaged: boolean) => void>()
+    let engaged = true
+    deps.minecraftContextService = { bindBot: vi.fn(), unbindBot: vi.fn() }
+    deps.taskExecutor.off = vi.fn()
+    deps.taskExecutor.getAvailableActions = vi.fn(() => [createAsyncControlAction('goToPlayer')])
+    deps.taskExecutor.executeActionWithResult = vi.fn(async () => 'ok')
+    deps.eventBus.subscribe = vi.fn(() => () => {})
+    deps.reflexManager = {
+      getContextSnapshot: vi.fn(() => ({
+        ...createReflexSnapshot(),
+        autonomy: { followPlayer: null, followActive: false, reflexEngaged: engaged },
+      })),
+      clearFollowTarget: vi.fn(),
+      isReflexEngaged: vi.fn(() => engaged),
+      onReflexEngagedChange: vi.fn((listener: (value: boolean) => void) => {
+        engagedListeners.add(listener)
+        return () => engagedListeners.delete(listener)
+      }),
+    }
+
+    const brain: any = new Brain(deps)
+    const bot = { interrupt: vi.fn() }
+    brain.init(bot)
+    brain.enqueueEvent = vi.fn(async () => undefined)
+
+    await brain.enqueueControlAction(bot, {
+      tool: 'goToPlayer',
+      params: { player_name: 'Alex', closeness: 2 },
+    }, 1)
+
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(deps.taskExecutor.executeActionWithResult).not.toHaveBeenCalled()
+    expect(brain.getDebugSnapshot().actionQueue.counts.pending).toBe(1)
+
+    engaged = false
+    for (const listener of engagedListeners) listener(false)
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    expect(deps.taskExecutor.executeActionWithResult).toHaveBeenCalledTimes(1)
+    expect(brain.getDebugSnapshot().actionQueue.counts.total).toBe(0)
+    brain.destroy()
+  })
+
+  it('does not resume user-stopped control actions after reflexEngaged clears', async () => {
+    const deps: any = createDeps('await skip()')
+    const engagedListeners = new Set<(engaged: boolean) => void>()
+    let engaged = true
+    deps.minecraftContextService = { bindBot: vi.fn(), unbindBot: vi.fn() }
+    deps.taskExecutor.off = vi.fn()
+    deps.taskExecutor.getAvailableActions = vi.fn(() => [createAsyncControlAction('goToPlayer')])
+    deps.taskExecutor.executeActionWithResult = vi.fn(async (action: { tool: string }) => {
+      if (action.tool === 'stop')
+        return 'all actions stopped'
+      return 'ok'
+    })
+    deps.eventBus.subscribe = vi.fn(() => () => {})
+    deps.reflexManager = {
+      getContextSnapshot: vi.fn(() => ({
+        ...createReflexSnapshot(),
+        autonomy: { followPlayer: null, followActive: false, reflexEngaged: engaged },
+      })),
+      clearFollowTarget: vi.fn(),
+      isReflexEngaged: vi.fn(() => engaged),
+      onReflexEngagedChange: vi.fn((listener: (value: boolean) => void) => {
+        engagedListeners.add(listener)
+        return () => engagedListeners.delete(listener)
+      }),
+    }
+
+    const brain: any = new Brain(deps)
+    const bot = { interrupt: vi.fn() }
+    brain.init(bot)
+    brain.enqueueEvent = vi.fn(async () => undefined)
+
+    await brain.enqueueControlAction(bot, {
+      tool: 'goToPlayer',
+      params: { player_name: 'Alex', closeness: 2 },
+    }, 1)
+
+    await brain.executeStopAction(bot, 2)
+    engaged = false
+    for (const listener of engagedListeners) listener(false)
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    const goToPlayerCalls = deps.taskExecutor.executeActionWithResult.mock.calls.filter(
+      (call: Array<{ tool?: string }>) => call[0]?.tool === 'goToPlayer',
+    )
+    expect(goToPlayerCalls).toHaveLength(0)
+    expect(brain.getDebugSnapshot().actionQueue.counts.total).toBe(0)
+    brain.destroy()
+  })
+
+  it('does not resume queued control actions when reflexEngaged clears due to disconnect', async () => {
+    const deps: any = createDeps('await skip()')
+    const engagedListeners = new Set<(engaged: boolean, reason: 'normal' | 'disconnected' | 'destroyed') => void>()
+    let engaged = true
+    let disconnected = false
+    deps.minecraftContextService = { bindBot: vi.fn(), unbindBot: vi.fn() }
+    deps.taskExecutor.off = vi.fn()
+    deps.taskExecutor.getAvailableActions = vi.fn(() => [createAsyncControlAction('goToPlayer')])
+    deps.taskExecutor.executeActionWithResult = vi.fn(async () => 'ok')
+    deps.eventBus.subscribe = vi.fn(() => () => {})
+    deps.reflexManager = {
+      getContextSnapshot: vi.fn(() => ({
+        ...createReflexSnapshot(),
+        autonomy: { followPlayer: null, followActive: false, reflexEngaged: engaged },
+      })),
+      clearFollowTarget: vi.fn(),
+      isReflexEngaged: vi.fn(() => engaged),
+      isDisconnected: vi.fn(() => disconnected),
+      onReflexEngagedChange: vi.fn((listener: (value: boolean, reason: 'normal' | 'disconnected' | 'destroyed') => void) => {
+        engagedListeners.add(listener)
+        return () => engagedListeners.delete(listener)
+      }),
+    }
+
+    const brain: any = new Brain(deps)
+    const bot = { interrupt: vi.fn() }
+    brain.init(bot)
+    brain.enqueueEvent = vi.fn(async () => undefined)
+
+    await brain.enqueueControlAction(bot, {
+      tool: 'goToPlayer',
+      params: { player_name: 'Alex', closeness: 2 },
+    }, 1)
+
+    disconnected = true
+    engaged = false
+    for (const listener of engagedListeners) listener(false, 'disconnected')
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    expect(deps.taskExecutor.executeActionWithResult).not.toHaveBeenCalled()
+    expect(brain.getDebugSnapshot().actionQueue.counts.pending).toBe(1)
+    brain.destroy()
+  })
+
+  it('resumes queued control actions after pause is lifted following an escape', async () => {
+    const deps: any = createDeps('await skip()')
+    const engagedListeners = new Set<(engaged: boolean, reason: 'normal' | 'disconnected' | 'destroyed') => void>()
+    let engaged = true
+    deps.minecraftContextService = { bindBot: vi.fn(), unbindBot: vi.fn() }
+    deps.taskExecutor.off = vi.fn()
+    deps.taskExecutor.getAvailableActions = vi.fn(() => [createAsyncControlAction('goToPlayer')])
+    deps.taskExecutor.executeActionWithResult = vi.fn(async () => 'ok')
+    deps.eventBus.subscribe = vi.fn(() => () => {})
+    deps.reflexManager = {
+      getContextSnapshot: vi.fn(() => ({
+        ...createReflexSnapshot(),
+        autonomy: { followPlayer: null, followActive: false, reflexEngaged: engaged },
+      })),
+      clearFollowTarget: vi.fn(),
+      isReflexEngaged: vi.fn(() => engaged),
+      isDisconnected: vi.fn(() => false),
+      onReflexEngagedChange: vi.fn((listener: (value: boolean, reason: 'normal' | 'disconnected' | 'destroyed') => void) => {
+        engagedListeners.add(listener)
+        return () => engagedListeners.delete(listener)
+      }),
+    }
+
+    const brain: any = new Brain(deps)
+    const bot = { interrupt: vi.fn() }
+    brain.init(bot)
+    brain.enqueueEvent = vi.fn(async () => undefined)
+
+    await brain.enqueueControlAction(bot, {
+      tool: 'goToPlayer',
+      params: { player_name: 'Alex', closeness: 2 },
+    }, 1)
+
+    brain.setPaused(true)
+    engaged = false
+    for (const listener of engagedListeners) listener(false, 'normal')
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(deps.taskExecutor.executeActionWithResult).not.toHaveBeenCalled()
+
+    brain.setPaused(false)
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(deps.taskExecutor.executeActionWithResult).toHaveBeenCalledTimes(1)
+    expect(brain.getDebugSnapshot().actionQueue.counts.total).toBe(0)
+    brain.destroy()
+  })
+
+  it('resumes queued action with real ReflexManager when oxygen recovers between physics ticks', async () => {
+    const emitter = new EventEmitter()
+    const rawBot = {
+      username: 'AiriBot',
+      entity: {
+        isInLava: false,
+        isInWater: true,
+        position: { x: 0, y: 60, z: 0 },
+      },
+      oxygenLevel: 6,
+      players: {},
+      blockAt: () => null,
+      lookAt: vi.fn(async () => {}),
+      setControlState: vi.fn(),
+      clearControlStates: vi.fn(),
+      stopDigging: vi.fn(),
+      deactivateItem: vi.fn(),
+      pvp: { stop: vi.fn() },
+      pathfinder: { goal: null, setGoal: vi.fn() },
+      on: emitter.on.bind(emitter),
+      once: emitter.once.bind(emitter),
+      off: emitter.off.bind(emitter),
+      removeListener: emitter.removeListener.bind(emitter),
+    }
+    const bot = { bot: rawBot, emit: vi.fn(), interrupt: vi.fn() } as unknown as MineflayerWithAgents
+
+    const deps: any = createDeps('await skip()')
+    const taskExecutorEmitter = new EventEmitter()
+    deps.minecraftContextService = { bindBot: vi.fn(), unbindBot: vi.fn() }
+    deps.eventBus.subscribe = vi.fn(() => () => {})
+    deps.taskExecutor = Object.assign(taskExecutorEmitter, {
+      getAvailableActions: vi.fn(() => [createAsyncControlAction('goToPlayer')]),
+      executeActionWithResult: vi.fn(async () => 'ok'),
+    })
+    const reflexLogger = {
+      log: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+      withError: vi.fn().mockReturnThis(),
+      withFields: vi.fn().mockReturnThis(),
+    }
+    const reflexManager = new ReflexManager({
+      eventBus: deps.eventBus,
+      taskExecutor: deps.taskExecutor,
+      logger: reflexLogger as any,
+    })
+    deps.reflexManager = reflexManager
+
+    reflexManager.init(bot)
+    const brain: any = new Brain(deps)
+    brain.init(bot)
+    brain.enqueueEvent = vi.fn(async () => undefined)
+
+    await brain.enqueueControlAction(bot, {
+      tool: 'goToPlayer',
+      params: { player_name: 'Alex', closeness: 2 },
+    }, 1)
+
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(deps.taskExecutor.executeActionWithResult).not.toHaveBeenCalled()
+    expect(brain.getDebugSnapshot().actionQueue.counts.pending).toBe(1)
+
+    // Oxygen recovers before the next physicsTick runs.
+    rawBot.oxygenLevel = 7
+    emitter.emit('physicsTick')
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    expect(deps.taskExecutor.executeActionWithResult).toHaveBeenCalledTimes(1)
+    expect(brain.getDebugSnapshot().actionQueue.counts.total).toBe(0)
+
+    brain.destroy()
+    reflexManager.destroy()
   })
 })

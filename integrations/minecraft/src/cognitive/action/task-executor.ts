@@ -61,11 +61,19 @@ export class TaskExecutor extends EventEmitter {
       return 'Action cancelled'
     }
 
-    return this.runSingleAction(action)
+    return this.runSingleAction(action, cancellationToken)
   }
 
-  private async runSingleAction(action: ActionInstruction): Promise<unknown> {
+  private async runSingleAction(action: ActionInstruction, cancellationToken?: CancellationToken): Promise<unknown> {
     this.emit('action:started', { action })
+
+    const abortController = new AbortController()
+    if (cancellationToken?.isCancelled) {
+      abortController.abort()
+    }
+    cancellationToken?.onCancelled(() => {
+      abortController.abort()
+    })
 
     try {
       const step = {
@@ -73,19 +81,26 @@ export class TaskExecutor extends EventEmitter {
         tool: action.tool,
         params: action.params,
       }
-      const result = await this.actionRegistry.performAction(step)
+      const result = await this.actionRegistry.performAction(step, {
+        signal: abortController.signal,
+      })
+
+      if (cancellationToken?.isCancelled) {
+        this.emit('action:cancelled', { action })
+        return result
+      }
 
       this.emit('action:completed', { action, result })
       return result
     }
     catch (error) {
-      this.logger.withError(error).error('Action execution failed')
-
-      // Interrupts are special - no feedback needed
-      if (error instanceof ActionError && error.code === 'INTERRUPTED') {
-        return
+      if (cancellationToken?.isCancelled || (error instanceof ActionError && error.code === 'INTERRUPTED')) {
+        this.logger.withFields({ tool: action.tool }).log('Action execution interrupted')
+        this.emit('action:cancelled', { action, error })
+        return undefined
       }
 
+      this.logger.withError(error).error('Action execution failed')
       this.emit('action:failed', { action, error })
       throw error
     }

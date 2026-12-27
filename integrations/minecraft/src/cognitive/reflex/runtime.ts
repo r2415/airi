@@ -10,6 +10,7 @@ import { errorMessageFrom } from '@moeru/std'
 import { computed, effect, signal } from 'alien-signals'
 import { Vec3 } from 'vec3'
 
+import { interruptBotBody, isInHazard } from './behaviors/escape-hazard'
 import { ReflexContext } from './context'
 import { selectMode } from './modes'
 
@@ -18,12 +19,21 @@ import { selectMode } from './modes'
  *
  * While an async reflex behavior's promise is in flight its slot stays locked, so a long
  * survival action (e.g. the ~1.5s auto-eat equip+consume) cannot be preempted mid-animation
- * by another reflex re-equipping (which would cancel `bot.consume()`) and drop the survival
- * bite in exactly the low-health combat case auto-eat exists to handle. Normal completion
- * releases the slot earlier via the promise's `.finally`; this cap only bounds a behavior
+ * by a lower-priority reflex re-equipping (which would cancel `bot.consume()`). Urgent
+ * behaviors marked `canPreempt: true` (e.g. escape-hazard) may still preempt immediately.
+ * Normal completion releases the slot earlier via `.finally`; this cap only bounds a behavior
  * whose promise never settles, so reflex selection can resume instead of locking forever.
  */
 const BEHAVIOR_RUN_DEADLOCK_MS = 10_000
+
+interface ActiveBehaviorRun {
+  runId: number
+  behavior: ReflexBehavior
+  bot: MineflayerWithAgents
+  abortController: AbortController
+  startedAt: number
+  deadlineAt: number
+}
 
 export class ReflexRuntime {
   private readonly followMovementsByBot = new WeakMap<object, InstanceType<typeof pathfinderModel.Movements>>()
@@ -37,8 +47,9 @@ export class ReflexRuntime {
   private readonly followDistance = computed(() => this.context.autonomy().followDistance)
   private readonly reflexEngaged = computed(() => this.context.autonomy().reflexEngaged)
   private readonly followTargetVisible = signal(false)
-  private activeBehaviorUntil: number | null = null
-  private activeAutoFollowPlayer: string | null = null
+  private runSeq = 0
+  private activeRun: ActiveBehaviorRun | null = null
+  private followGoal: InstanceType<typeof pathfinderModel.goals.GoalFollow> | null = null
 
   public constructor(
     private readonly deps: {
@@ -114,7 +125,7 @@ export class ReflexRuntime {
   }
 
   private onEnterMode(mode: ReflexModeId, _bot: MineflayerWithAgents | null): void {
-    if (mode === 'work' || mode === 'wander' || mode === 'alert')
+    if (mode === 'work' || mode === 'wander')
       this.stopAutoFollow(_bot)
   }
 
@@ -127,6 +138,70 @@ export class ReflexRuntime {
 
   public registerBehavior(behavior: ReflexBehavior): void {
     this.behaviors.push(behavior)
+  }
+
+  /**
+   * Invalidate all in-flight reflex runs (for example on disconnect or destroy).
+   * Late completions from invalidated runs must not release `reflexEngaged` or touch controls.
+   */
+  public invalidateAllRuns(reason: 'destroyed' | 'disconnected'): void {
+    // Clear activeBot first so resetting reflexEngaged cannot reconcile auto-follow on a closing socket.
+    this.setActiveBot(null)
+    this.runSeq += 1
+    const previous = this.activeRun
+    this.activeRun = null
+    this.activeBehaviorId(null)
+    if (previous) {
+      previous.abortController.abort(new Error(reason))
+    }
+    this.context.updateAutonomy({ reflexEngaged: false })
+  }
+
+  private invalidateActiveRun(reason: 'preempted' | 'deadlock'): void {
+    this.runSeq += 1
+    const previous = this.activeRun
+    this.activeRun = null
+    this.activeBehaviorId(null)
+    if (previous) {
+      previous.abortController.abort(new Error(reason))
+    }
+    // Keep reflexEngaged high during preemption so auto-follow and Brain do not blink awake
+    // before the preempting escape behavior takes ownership.
+    if (reason === 'deadlock') {
+      this.context.updateAutonomy({ reflexEngaged: false })
+    }
+  }
+
+  /**
+   * Per-physics-tick fast path that only evaluates `canPreempt` hazard behaviors.
+   * Avoids scanning players or updating environment context when no hazard is active.
+   */
+  public tickHazardFastPath(bot: MineflayerWithAgents): string | null {
+    if (!bot.bot.entity)
+      return null
+
+    const now = Date.now()
+    if (this.activeRun && now >= this.activeRun.deadlineAt) {
+      this.invalidateActiveRun('deadlock')
+    }
+
+    if (this.activeRun?.behavior.canPreempt)
+      return null
+
+    const ctx = this.context.getSnapshot()
+    const api = { bot, context: this.context }
+    const best = this.selectBestBehavior(ctx, api, now, true)
+    if (!best) {
+      // Clear a held reflexEngaged latch left by a timed-out escape once the hazard is gone.
+      if (!this.activeRun && ctx.autonomy.reflexEngaged && !isInHazard(bot.bot as Parameters<typeof isInHazard>[0])) {
+        this.context.updateAutonomy({ reflexEngaged: false })
+      }
+      return null
+    }
+
+    this.setActiveBot(bot)
+    this.context.updateNow(now)
+    return this.startBehaviorRun(best.behavior, bot, now, 0)
   }
 
   public tick(bot: MineflayerWithAgents, deltaMs: number): string | null {
@@ -199,17 +274,43 @@ export class ReflexRuntime {
       this.transitionMode(nextMode, bot)
     }
 
-    if (this.activeBehaviorUntil && now < this.activeBehaviorUntil)
-      return null
-
-    this.activeBehaviorId(null)
-    this.activeBehaviorUntil = null
+    if (this.activeRun && now >= this.activeRun.deadlineAt) {
+      this.invalidateActiveRun('deadlock')
+    }
 
     const ctx = this.context.getSnapshot()
     const api = { bot, context: this.context }
 
+    if (this.activeRun) {
+      if (this.activeRun.behavior.canPreempt)
+        return null
+
+      // Only urgent behaviors (canPreempt) may interrupt a running async reflex such as auto-eat.
+      const urgent = this.selectBestBehavior(ctx, api, now, true)
+      if (!urgent)
+        return null
+
+      return this.startBehaviorRun(urgent.behavior, bot, now, deltaMs)
+    }
+
+    const best = this.selectBestBehavior(ctx, api, now, false)
+    if (!best)
+      return null
+
+    return this.startBehaviorRun(best.behavior, bot, now, deltaMs)
+  }
+
+  private selectBestBehavior(
+    ctx: ReturnType<ReflexContext['getSnapshot']>,
+    api: { bot: MineflayerWithAgents, context: ReflexContext },
+    now: number,
+    preemptOnly: boolean,
+  ): { behavior: ReflexBehavior, score: number } | null {
     let best: { behavior: ReflexBehavior, score: number } | null = null
     for (const behavior of this.behaviors) {
+      if (preemptOnly && !behavior.canPreempt)
+        continue
+
       if (!behavior.modes.includes(this.mode()))
         continue
 
@@ -229,36 +330,75 @@ export class ReflexRuntime {
         best = { behavior, score }
     }
 
-    if (!best)
-      return null
+    return best
+  }
 
-    this.activeBehaviorId(best.behavior.id)
-    this.runHistory.set(best.behavior.id, { lastRunAt: now })
+  private startBehaviorRun(
+    behavior: ReflexBehavior,
+    bot: MineflayerWithAgents,
+    now: number,
+    deltaMs: number,
+  ): string | null {
+    if (this.activeRun) {
+      this.invalidateActiveRun('preempted')
+    }
+
+    if (behavior.canPreempt) {
+      interruptBotBody(bot)
+    }
+
+    const runId = ++this.runSeq
+    const abortController = new AbortController()
+    const runApi = {
+      bot,
+      context: this.context,
+      execution: {
+        runId,
+        isCurrent: () => this.runSeq === runId,
+        signal: abortController.signal,
+      },
+    }
+
+    this.activeBehaviorId(behavior.id)
+    this.runHistory.set(behavior.id, { lastRunAt: now })
 
     try {
-      const maybePromise = best.behavior.run(api)
-      if (maybePromise && typeof (maybePromise as any).then === 'function') {
-        // Lock the slot for the whole async run (released early by `.finally` below), bounded
-        // only by the deadlock breaker. This was a 50ms cap, which released the slot mid-run
-        // and let another reflex preempt a long survival action (e.g. auto-eat). See #1915.
-        this.activeBehaviorUntil = now + Math.max(deltaMs, BEHAVIOR_RUN_DEADLOCK_MS)
-        void (maybePromise as Promise<void>).finally(() => {
-          // Behavior ends naturally; next tick can run a new one.
-          this.activeBehaviorUntil = null
-          this.activeBehaviorId(null)
-        })
+      const maybePromise = behavior.run(runApi)
+      if (maybePromise) {
+        this.activeRun = {
+          runId,
+          behavior,
+          bot,
+          abortController,
+          startedAt: now,
+          deadlineAt: now + Math.max(deltaMs, BEHAVIOR_RUN_DEADLOCK_MS),
+        }
+        // Handle rejection before finally so a preempted consume()/dig() cannot trigger an unhandled rejection.
+        void maybePromise
+          .catch((err) => {
+            if (this.runSeq === runId) {
+              this.deps.logger.withError(err as Error).error('ReflexRuntime: behavior failed')
+            }
+          })
+          .finally(() => {
+            if (this.activeRun?.runId === runId) {
+              this.activeRun = null
+              this.activeBehaviorId(null)
+            }
+          })
       }
-      else {
-        // Synchronous behavior ends immediately.
+      else if (this.runSeq === runId) {
         this.activeBehaviorId(null)
       }
 
-      return best.behavior.id
+      return behavior.id
     }
     catch (err) {
       this.deps.logger.withError(err as Error).error('ReflexRuntime: behavior failed')
-      this.activeBehaviorId(null)
-      this.activeBehaviorUntil = null
+      if (this.activeRun?.runId === runId)
+        this.activeRun = null
+      if (this.runSeq === runId)
+        this.activeBehaviorId(null)
       return null
     }
   }
@@ -295,14 +435,7 @@ export class ReflexRuntime {
       return
     }
 
-    // Explicit task modes (work/wander) take priority over idle follow and suppress it.
-    //
-    // NOTICE: 'alert' was previously here too, which meant any nearby threat (e.g. mobs in a cave)
-    // flipped the bot to 'alert' and SILENTLY cancelled auto-follow — so "follow me down the mine"
-    // left the bot standing still near hostiles. There is currently no alert/defend behavior that
-    // sets a competing pathfinder goal (the only reflex behavior is idle-gaze), so suppressing follow
-    // during alert gave the bot nothing useful to do. A companion should stay with its owner INTO
-    // danger, so alert no longer cancels follow.
+    // Work and exploration own their routes. A nearby threat alone must not stop an escort.
     if (mode === 'work' || mode === 'wander') {
       if (snapshot.autonomy.followActive)
         this.context.updateAutonomy({ followActive: false })
@@ -333,8 +466,10 @@ export class ReflexRuntime {
       return
     }
 
-    if (this.activeAutoFollowPlayer === followPlayer && snapshot.autonomy.followActive)
+    if (this.followGoal?.entity === target && this.followGoal.rangeSq === followDistance ** 2
+      && bot.bot.pathfinder.goal === this.followGoal && snapshot.autonomy.followActive) {
       return
+    }
 
     try {
       const movements = this.followMovementsByBot.get(bot.bot)
@@ -343,8 +478,8 @@ export class ReflexRuntime {
         this.followMovementsByBot.set(bot.bot, movements)
 
       bot.bot.pathfinder.setMovements(movements)
-      bot.bot.pathfinder.setGoal(new goals.GoalFollow(target, followDistance), true)
-      this.activeAutoFollowPlayer = followPlayer
+      this.followGoal = new goals.GoalFollow(target, followDistance)
+      bot.bot.pathfinder.setGoal(this.followGoal, true)
       this.deps.logger.withFields({ followPlayer, followDistance, mode }).log('ReflexRuntime: auto-follow engaged (GoalFollow set)')
       this.context.updateAutonomy({
         followActive: true,
@@ -361,12 +496,14 @@ export class ReflexRuntime {
   }
 
   private stopAutoFollow(bot: MineflayerWithAgents | null): void {
-    if (!this.activeAutoFollowPlayer)
+    const goal = this.followGoal
+    this.followGoal = null
+    if (!goal || bot?.bot.pathfinder.goal !== goal)
       return
 
-    this.activeAutoFollowPlayer = null
     try {
-      bot?.bot.pathfinder.stop()
+      // stop() waits for the next waypoint and can cancel the task that replaces follow.
+      bot.bot.pathfinder.setGoal(null)
     }
     catch {
       // Ignore cleanup errors from transient pathfinder state.

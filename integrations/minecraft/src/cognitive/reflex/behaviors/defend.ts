@@ -6,12 +6,8 @@ import { attackEntity } from '../../../skills/combat'
 import { isHostile } from '../../../utils/mcdata'
 import { recentAttacker } from '../../perception/events/definitions/attacker-tracker'
 
-// Dominates idle-gaze; sits just below auto-eat (1000) so eating at critical health still wins.
+// Sits just below auto-eat (1000) so eating at critical health still wins.
 const SCORE = 900
-
-// Guards against re-entry: the reflex tick can re-fire while attackEntity is still in flight, and we
-// must not start a second pvp engagement on top of the first.
-let combatInFlight = false
 
 /**
  * Whether the bot should auto-defend against this attacker.
@@ -46,8 +42,6 @@ export const defendBehavior: ReflexBehavior = {
   // Survival overrides whatever else the bot is doing, in any mode.
   modes: ['idle', 'social', 'alert', 'wander', 'work'],
   when: (ctx) => {
-    if (combatInFlight)
-      return false
     // Yield while another reflex already owns the body (e.g. an in-progress survival bite from
     // auto-eat, or an escape-hazard climb): preempting it here would let attackEntity re-equip a weapon
     // and cancel that reflex mid-action. The reflex releases reflexEngaged when it finishes, after which
@@ -58,24 +52,26 @@ export const defendBehavior: ReflexBehavior = {
   },
   score: () => SCORE,
   run: async (api) => {
+    const isCurrent = () => api.execution ? api.execution.isCurrent() : true
     const attacker = recentAttacker(Date.now())
-    if (!isEngageableMob(attacker))
+    if (!isEngageableMob(attacker) || !isCurrent())
       return
 
-    combatInFlight = true
     // Let the pvp chase own the pathfinder; auto-follow yields until combat ends.
     api.context.updateAutonomy({ reflexEngaged: true })
     try {
       // NOTICE: recentAttacker stores the live mineflayer entity (the damage_event source); it is
       // typed narrowly as AttackerEntity, so widen it back to Entity for attackEntity/pvp.
-      await attackEntity(api.bot, attacker as unknown as Entity, true)
+      await attackEntity(api.bot, attacker as unknown as Entity, true, {
+        signal: api.execution?.signal,
+      })
     }
     catch {
       // Mob despawned / unreachable / fight interrupted — the next tick re-evaluates.
     }
     finally {
-      combatInFlight = false
-      api.context.updateAutonomy({ reflexEngaged: false })
+      if (isCurrent())
+        api.context.updateAutonomy({ reflexEngaged: false })
     }
   },
 }

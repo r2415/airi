@@ -8,6 +8,7 @@ import pathfinder from 'mineflayer-pathfinder'
 import { sleep } from '@moeru/std'
 import { Vec3 } from 'vec3'
 
+import { sleepWithAbort } from '../../utils/abortable-sleep'
 import { ActionError } from '../../utils/errors'
 import { useLogger } from '../../utils/logger'
 import { McData } from '../../utils/mcdata'
@@ -437,27 +438,55 @@ export async function tillAndSow(
 export async function pickupNearbyItems(
   mineflayer: Mineflayer,
   distance = 8,
-): Promise<void> {
-  const getNearestItem = (bot: Bot) =>
-    bot.nearestEntity(
-      entity =>
-        entity.name === 'item'
-        && entity.onGround
-        && bot.entity.position.distanceTo(entity.position) < distance,
-    )
-  let nearestItem = getNearestItem(mineflayer.bot)
+  options?: { signal?: AbortSignal },
+): Promise<boolean> {
+  const externalSignal = options?.signal
+  const localAbort = new AbortController()
+  if (externalSignal?.aborted)
+    localAbort.abort()
 
-  let pickedUp = 0
-  while (nearestItem) {
-    // bot.pathfinder.setMovements(new pf.Movements(bot));
-    await patchedGoto(mineflayer.bot, new pathfinder.goals.GoalFollow(nearestItem, 0.8))
-    await sleep(500)
-    const prev = nearestItem
-    nearestItem = getNearestItem(mineflayer.bot)
-    if (prev === nearestItem) {
-      break
-    }
-    pickedUp++
+  const onInterrupt = () => {
+    localAbort.abort()
   }
-  logger.log(`Picked up ${pickedUp} items.`)
+
+  mineflayer.once?.('interrupt', onInterrupt)
+  externalSignal?.addEventListener('abort', onInterrupt, { once: true })
+
+  try {
+    if (localAbort.signal.aborted)
+      return false
+
+    const getNearestItem = (bot: Bot) =>
+      bot.nearestEntity(
+        entity =>
+          entity.name === 'item'
+          && entity.onGround
+          && bot.entity.position.distanceTo(entity.position) < distance,
+      )
+    let nearestItem = getNearestItem(mineflayer.bot)
+
+    let pickedUp = 0
+    while (nearestItem && !localAbort.signal.aborted) {
+      const navResult = await patchedGoto(mineflayer.bot, new pathfinder.goals.GoalFollow(nearestItem, 0.8))
+      if (localAbort.signal.aborted || (!navResult.ok && navResult.reason === 'interrupted'))
+        return false
+
+      await sleepWithAbort(500, localAbort.signal)
+      if (localAbort.signal.aborted)
+        return false
+
+      const prev = nearestItem
+      nearestItem = getNearestItem(mineflayer.bot)
+      if (prev === nearestItem) {
+        break
+      }
+      pickedUp++
+    }
+    logger.log(`Picked up ${pickedUp} items.`)
+    return !localAbort.signal.aborted
+  }
+  finally {
+    mineflayer.off?.('interrupt', onInterrupt)
+    externalSignal?.removeEventListener('abort', onInterrupt)
+  }
 }

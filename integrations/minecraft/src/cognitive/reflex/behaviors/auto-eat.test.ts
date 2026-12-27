@@ -85,4 +85,37 @@ describe('autoEatBehavior.run', () => {
     await expect(autoEatBehavior.run(api)).rejects.toThrow('interrupted')
     expect(context.autonomy().reflexEngaged).toBe(false)
   })
+
+  it('skips consume and preserves reflexEngaged when invalidated during equip', async () => {
+    let current = true
+    let consumed = false
+    const { api, context } = runApi({
+      onEquip: () => { current = false },
+      onConsume: () => { consumed = true },
+    })
+    api.execution = {
+      runId: 1,
+      isCurrent: () => current,
+      signal: new AbortController().signal,
+    }
+
+    await autoEatBehavior.run(api)
+    expect(consumed).toBe(false)
+    expect(context.autonomy().reflexEngaged).toBe(true)
+  })
+
+  it('does not release reflexEngaged when invalidated during consume', async () => {
+    let current = true
+    const { api, context } = runApi({
+      onConsume: () => { current = false },
+    })
+    api.execution = {
+      runId: 1,
+      isCurrent: () => current,
+      signal: new AbortController().signal,
+    }
+
+    await autoEatBehavior.run(api)
+    expect(context.autonomy().reflexEngaged).toBe(true)
+  })
 })

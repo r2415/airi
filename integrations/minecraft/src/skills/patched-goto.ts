@@ -1,4 +1,7 @@
 import type { Bot } from 'mineflayer'
+import type { goals, Move, PartiallyComputedPath } from 'mineflayer-pathfinder'
+
+import { errorMessageFrom } from '@moeru/std'
 
 import { useLogger } from '../utils/logger'
 
@@ -15,9 +18,11 @@ const MIN_TIMEOUT_MS = 15_000 // absolute floor 15s
 const MAX_TIMEOUT_MS = 300_000 // absolute ceiling 5min
 
 // --- Progress / Stagnation ---
-const PROGRESS_INTERVAL_MS = 5_000 // check progress every 5s
-const STAGNATION_THRESHOLD = 1.5 // blocks — less than this = stagnant
-const MAX_STAGNANT_TICKS = 3 // 3 stagnant ticks (~15s) → cancel
+const PROGRESS_INTERVAL_MS = 1_000
+const STAGNATION_THRESHOLD = 1.5
+// One fresh route gives the bot a chance to recover before it returns control to the planner.
+const REPLAN_TICKS = 3
+const MAX_STAGNANT_TICKS = 6
 const DISTANCE_IMPROVEMENT_THRESHOLD = 0.75 // blocks — enough target-distance improvement to count as progress
 
 export interface PathfindResult {
@@ -51,12 +56,6 @@ interface MoveNode {
   toBreak: Array<{ x: number, y: number, z: number }>
   toPlace: Array<{ x: number, y: number, z: number }>
   parkour?: boolean
-}
-
-interface PathUpdateResult {
-  status: string
-  cost: number
-  path: MoveNode[]
 }
 
 export interface PathfindProgressSnapshot {
@@ -136,7 +135,7 @@ export function computeTimeoutFromEta(estimatedMs: number): number {
 }
 
 /**
- * A robust pathfinding wrapper that provides:
+ * Track each route until arrival, interruption or failure. This includes:
  * - ETA-based dynamic timeout (recalculated on path replanning)
  * - Periodic progress tracking with stagnation detection
  * - Structured result with telemetry
@@ -146,9 +145,11 @@ export function computeTimeoutFromEta(estimatedMs: number): number {
  */
 export function patchedGoto(
   bot: Bot,
-  goal: any,
+  goal: goals.Goal,
   options: {
     onProgress?: (info: PathfindProgressInfo) => void
+    /** End this route early when the search finds its target. */
+    stopWhen?: () => boolean
   } = {},
 ): Promise<PathfindResult> {
   return new Promise((resolve) => {
@@ -163,16 +164,25 @@ export function patchedGoto(
     let timeoutTimer: ReturnType<typeof setTimeout> | null = null
     let progressTimer: ReturnType<typeof setInterval> | null = null
     let settled = false
+    let computing = false
 
     function getDistanceToTarget(): number {
       try {
-        // Use the goal's heuristic if available, otherwise euclidean to start target
-        if (goal && typeof goal.heuristic === 'function') {
-          return goal.heuristic(bot.entity.position.floored())
-        }
+        const pos = bot.entity.position.floored()
+        const node: Move = Object.assign(pos, {
+          remainingBlocks: 0,
+          cost: 0,
+          toBreak: [],
+          toPlace: [],
+          parkour: false,
+          hash: pos.toString(),
+        })
+        return goal.heuristic(node)
       }
-      catch {}
-      return 0
+      catch {
+        // Some goals lose their tracked entity before Mineflayer emits path_stop.
+        return 0
+      }
     }
 
     function buildResult(ok: boolean, reason: PathfindResult['reason'], message: string): PathfindResult {
@@ -215,27 +225,71 @@ export function patchedGoto(
       setTimeout(resolve, 0, result)
     }
 
+    function releaseGoal(result: PathfindResult) {
+      if (settled)
+        return
+      // Remove our listeners first. setGoal emits goal_updated synchronously.
+      settle(result)
+      if (bot.pathfinder.goal === goal)
+        bot.pathfinder.setGoal(null)
+    }
+
+    function requestPath() {
+      try {
+        bot.pathfinder.setGoal(goal)
+      }
+      catch (err) {
+        releaseGoal(buildResult(false, 'error', errorMessageFrom(err) ?? 'Failed to set pathfinding goal'))
+      }
+    }
+
+    function startPath(): boolean {
+      let staleStopCleared = false
+      const onStaleStop = () => {
+        staleStopCleared = true
+      }
+
+      try {
+        bot.once('path_stop', onStaleStop)
+        try {
+          bot.pathfinder.setGoal(goal)
+        }
+        finally {
+          bot.removeListener('path_stop', onStaleStop)
+        }
+
+        // A prior pathfinder.stop() leaves stopPathing latched, which clears stateGoal synchronously during setGoal.
+        if (staleStopCleared)
+          bot.pathfinder.setGoal(goal)
+
+        return true
+      }
+      catch (err) {
+        releaseGoal(buildResult(false, 'error', errorMessageFrom(err) ?? 'Failed to set pathfinding goal'))
+        return false
+      }
+    }
+
     function resetTimeout() {
       if (timeoutTimer) {
         clearTimeout(timeoutTimer)
       }
       timeoutTimer = setTimeout(() => {
         logger.withFields({ elapsedMs: Date.now() - startTime, estimatedMs: currentEstimatedMs, timeoutMs: currentTimeoutMs }).log('Pathfinding timeout reached')
-        try {
-          bot.pathfinder.stop()
-        }
-        catch {}
-        settle(buildResult(false, 'timeout', `Navigation timed out after ${Math.round((Date.now() - startTime) / 1000)}s (ETA was ${Math.round(currentEstimatedMs / 1000)}s)`))
-      }, currentTimeoutMs)
+        releaseGoal(buildResult(false, 'timeout', `Navigation timed out after ${Math.round((Date.now() - startTime) / 1000)}s (ETA was ${Math.round(currentEstimatedMs / 1000)}s)`))
+      }, Math.min(currentTimeoutMs, MAX_TIMEOUT_MS - (Date.now() - startTime)))
     }
 
     // --- Event handlers ---
 
-    function onGoalReached() {
+    function onGoalReached(reached: goals.Goal) {
+      if (reached !== goal)
+        return
       settle(buildResult(true, 'success', 'Reached the goal'))
     }
 
-    function onPathUpdate(results: PathUpdateResult) {
+    function onPathUpdate(results: PartiallyComputedPath) {
+      computing = results.status === 'partial'
       // Recalculate ETA from the new path
       if (results.path && results.path.length > 0) {
         currentEstimatedMs = estimatePathTimeMs(results.path)
@@ -249,18 +303,18 @@ export function patchedGoto(
       // If there's a partial path, the bot should walk it while A* continues.
       if (results.path.length === 0) {
         if (results.status === 'noPath') {
-          settle(buildResult(false, 'noPath', 'No path to the goal'))
+          releaseGoal(buildResult(false, 'noPath', 'No path to the goal'))
         }
         else if (results.status === 'timeout') {
-          settle(buildResult(false, 'noPath', 'Pathfinding computation timed out (A* could not find a path in time)'))
+          releaseGoal(buildResult(false, 'noPath', 'Pathfinding computation timed out (A* could not find a path in time)'))
         }
         // else: empty path but status is 'partial' — still computing, don't fail yet
       }
     }
 
-    function onGoalUpdated(newGoal: any) {
+    function onGoalUpdated(newGoal: goals.Goal | null) {
       if (newGoal !== goal) {
-        settle(buildResult(false, 'interrupted', 'Goal was changed externally'))
+        settle(buildResult(false, 'interrupted', newGoal === null ? 'Path was stopped' : 'Goal was changed externally'))
       }
     }
 
@@ -272,6 +326,23 @@ export function patchedGoto(
     function checkProgress() {
       if (settled)
         return
+
+      if (bot.pathfinder.goal !== goal) {
+        onPathStop()
+        return
+      }
+      if (options.stopWhen) {
+        try {
+          if (options.stopWhen()) {
+            releaseGoal(buildResult(true, 'success', 'Found search target'))
+            return
+          }
+        }
+        catch (err) {
+          releaseGoal(buildResult(false, 'error', errorMessageFrom(err) ?? 'Search failed'))
+          return
+        }
+      }
 
       const currentPos = bot.entity.position.clone()
       const movedSinceLastTick = currentPos.distanceTo(lastProgressPos)
@@ -285,13 +356,14 @@ export function patchedGoto(
       })
 
       if (madeMeaningfulProgress) {
+        // Keep the last confirmed position across samples so slow movement accumulates.
         stagnantTicks = 0
+        lastProgressPos = currentPos
+        lastDistanceToTarget = distanceToTarget
       }
       else {
         stagnantTicks++
       }
-      lastProgressPos = currentPos
-      lastDistanceToTarget = distanceToTarget
 
       const progressInfo: PathfindProgressInfo = {
         elapsedMs: Date.now() - startTime,
@@ -306,18 +378,25 @@ export function patchedGoto(
       // Notify callback
       options.onProgress?.(progressInfo)
 
-      // Check stagnation limit
+      if (settled)
+        return
+      if (stagnantTicks === REPLAN_TICKS && !computing)
+        requestPath()
+
       if (stagnantTicks >= MAX_STAGNANT_TICKS) {
         logger.withFields({ stagnantTicks, pos: vecToCoord(currentPos) }).log('Pathfinding stagnation detected')
-        try {
-          bot.pathfinder.stop()
-        }
-        catch {}
-        settle(buildResult(false, 'stagnation', `Bot stagnated for ${stagnantTicks * PROGRESS_INTERVAL_MS / 1000}s without meaningful movement`))
+        releaseGoal(buildResult(false, 'stagnation', `Bot stagnated for ${stagnantTicks * PROGRESS_INTERVAL_MS / 1000}s without meaningful movement`))
       }
     }
 
     // --- Start ---
+    if (!startPath())
+      return
+    if (bot.pathfinder.goal !== goal) {
+      onPathStop()
+      return
+    }
+
     bot.on('goal_reached', onGoalReached)
     bot.on('path_update', onPathUpdate)
     bot.on('goal_updated', onGoalUpdated)
@@ -328,13 +407,5 @@ export function patchedGoto(
 
     // Start progress ticker
     progressTimer = setInterval(checkProgress, PROGRESS_INTERVAL_MS)
-
-    // Kick off pathfinding
-    try {
-      bot.pathfinder.setGoal(goal)
-    }
-    catch (err) {
-      settle(buildResult(false, 'error', `Failed to set pathfinding goal: ${(err as Error).message}`))
-    }
   })
 }

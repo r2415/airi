@@ -7,6 +7,7 @@ import pathfinderModel from 'mineflayer-pathfinder'
 
 import { sleep } from '@moeru/std'
 
+import { sleepWithAbort } from '../utils/abortable-sleep'
 import { isHostile } from '../utils/mcdata'
 import { log } from './base'
 import { patchedGoto } from './patched-goto'
@@ -50,13 +51,14 @@ export async function attackNearest(
   mineflayer: Mineflayer,
   mobType: string,
   kill = true,
+  options?: AttackEntityOptions,
 ): Promise<boolean> {
   // Search radius matches the bot's general scan radius (48) so "go hunt a cow/pig" can find targets
   // as far as it can otherwise perceive them, instead of the old hardcoded 24.
   const mob = getNearbyEntities(mineflayer, 48).find(entity => entity.name === mobType)
 
   if (mob) {
-    return await attackEntity(mineflayer, mob, kill)
+    return await attackEntity(mineflayer, mob, kill, options)
   }
 
   log(mineflayer, `Could not find any ${mobType} to attack.`)
@@ -103,21 +105,32 @@ export function shouldKeepWaitingForDrops(params: {
  * Tolerates the spawn delay: drops appear a few hundred ms after the kill, so an empty scan is not
  * treated as "done" — see {@link shouldKeepWaitingForDrops}.
  */
-async function collectNearbyDrops(mineflayer: Mineflayer, radius = 8, timeoutMs = 6000, idleGraceMs = 1500): Promise<void> {
+async function collectNearbyDrops(
+  mineflayer: Mineflayer,
+  radius = 8,
+  timeoutMs = 6000,
+  idleGraceMs = 1500,
+  options?: { isInterrupted?: () => boolean, signal?: AbortSignal },
+): Promise<void> {
+  const isInterrupted = options?.isInterrupted ?? (() => Boolean(options?.signal?.aborted))
   const deadline = Date.now() + timeoutMs
   const visited = new Set<number>()
   let lastFoundAt = Date.now()
   let collected = 0
 
-  while (Date.now() < deadline) {
+  while (Date.now() < deadline && !isInterrupted()) {
     const drop = getNearbyEntities(mineflayer, radius).find(e => e.name === 'item' && !visited.has(e.id))
     if (drop) {
       lastFoundAt = Date.now()
       visited.add(drop.id)
       try {
         const p = drop.position
-        await patchedGoto(mineflayer.bot, new goals.GoalNear(p.x, p.y, p.z, 1))
-        await sleep(300) // let the pickup register before scanning for the next drop
+        const navResult = await patchedGoto(mineflayer.bot, new goals.GoalNear(p.x, p.y, p.z, 1))
+        if (isInterrupted() || (!navResult.ok && navResult.reason === 'interrupted'))
+          break
+        await sleepWithAbort(300, options?.signal) // let the pickup register before scanning for the next drop
+        if (isInterrupted())
+          break
         collected++
       }
       catch {
@@ -130,7 +143,7 @@ async function collectNearbyDrops(mineflayer: Mineflayer, radius = 8, timeoutMs 
     // rescan rather than giving up immediately.
     if (!shouldKeepWaitingForDrops({ now: Date.now(), deadline, lastFoundAt, idleGraceMs }))
       break
-    await sleep(200)
+    await sleepWithAbort(200, options?.signal)
   }
 
   // Always log the count: 0 here is the signal that either nothing dropped or the drops were not
@@ -138,36 +151,78 @@ async function collectNearbyDrops(mineflayer: Mineflayer, radius = 8, timeoutMs 
   log(mineflayer, `Auto-collected ${collected} nearby drop(s).`)
 }
 
+export interface AttackEntityOptions {
+  signal?: AbortSignal
+}
+
 export async function attackEntity(
   mineflayer: Mineflayer,
   entity: Entity,
   kill = true,
+  options?: AttackEntityOptions,
 ): Promise<boolean> {
-  const pos = entity.position
-  await equipHighestAttack(mineflayer)
+  const externalSignal = options?.signal
+  const localAbort = new AbortController()
+  if (externalSignal?.aborted)
+    localAbort.abort()
 
-  if (!kill) {
-    if (mineflayer.bot.entity.position.distanceTo(pos) > 5) {
-      const goal = new goals.GoalNear(pos.x, pos.y, pos.z, 4)
-      await patchedGoto(mineflayer.bot, goal)
+  const onInterrupt = () => {
+    localAbort.abort()
+    try {
+      mineflayer.bot.pvp?.stop?.()
     }
-    await mineflayer.bot.attack(entity)
-    return true
+    catch {}
   }
 
-  mineflayer.once('interrupt', () => {
-    mineflayer.bot.pvp.stop()
-  })
+  // Register cancellation before the first await so interrupts during equip cancel the attack.
+  mineflayer.once?.('interrupt', onInterrupt)
+  externalSignal?.addEventListener('abort', onInterrupt, { once: true })
 
-  mineflayer.bot.pvp.attack(entity)
-  while (getNearbyEntities(mineflayer, 24).includes(entity)) {
-    await sleep(1000)
+  try {
+    if (localAbort.signal.aborted)
+      return false
+
+    const pos = entity.position
+    await equipHighestAttack(mineflayer)
+    if (localAbort.signal.aborted)
+      return false
+
+    if (!kill) {
+      if (mineflayer.bot.entity.position.distanceTo(pos) > 5) {
+        const goal = new goals.GoalNear(pos.x, pos.y, pos.z, 4)
+        const navResult = await patchedGoto(mineflayer.bot, goal)
+        if (localAbort.signal.aborted || (!navResult.ok && navResult.reason === 'interrupted'))
+          return false
+      }
+      if (localAbort.signal.aborted)
+        return false
+      await mineflayer.bot.attack(entity)
+      return true
+    }
+
+    if (localAbort.signal.aborted)
+      return false
+
+    mineflayer.bot.pvp.attack(entity)
+    while (!localAbort.signal.aborted && getNearbyEntities(mineflayer, 24).includes(entity)) {
+      await sleepWithAbort(1000, localAbort.signal)
+    }
+
+    if (localAbort.signal.aborted)
+      return false
+
+    log(mineflayer, `Successfully killed ${entity.name}.`)
+    // Auto-collect the drops so the caller doesn't have to manually find/navigate to item entities.
+    await collectNearbyDrops(mineflayer, 8, 6000, 1500, {
+      isInterrupted: () => localAbort.signal.aborted,
+      signal: localAbort.signal,
+    })
+    return !localAbort.signal.aborted
   }
-
-  log(mineflayer, `Successfully killed ${entity.name}.`)
-  // Auto-collect the drops so the caller doesn't have to manually find/navigate to item entities.
-  await collectNearbyDrops(mineflayer)
-  return true
+  finally {
+    mineflayer.off?.('interrupt', onInterrupt)
+    externalSignal?.removeEventListener('abort', onInterrupt)
+  }
 }
 
 export async function defendSelf(mineflayer: Mineflayer, range = 9): Promise<boolean> {

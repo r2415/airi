@@ -15,7 +15,7 @@ const REGEN_FOOD_THRESHOLD = 18
 // effect settles. The async run also blocks the behavior slot for its duration.
 const COOLDOWN_MS = 3_000
 
-// Dominates idle-gaze and other passive behaviors: survival eating comes first.
+// Dominates passive behaviors: survival eating comes first.
 const SCORE = 1_000
 
 /**
@@ -45,22 +45,23 @@ export const autoEatBehavior: ReflexBehavior = {
   },
   score: () => SCORE,
   run: async (api) => {
+    const isCurrent = () => api.execution ? api.execution.isCurrent() : true
     const bot = api.bot.bot
     const item = selectReadyFood(bot)
-    if (!item)
+    if (!item || !isCurrent())
       return
-    // Hold reflexEngaged across the whole equip+consume window. A fresh attacker stays valid in
-    // recentAttacker() for ~600ms — longer than the runtime's ~50ms async behavior slot — so without
-    // this guard the next tick could start the defend reflex, whose attackEntity re-equips a weapon and
-    // cancels the survival bite mid-animation (exactly the low-health-in-combat case this handles).
-    // defend.when() yields while reflexEngaged is set.
+    // Hold reflexEngaged across the whole equip+consume window so lower-priority reflexes (e.g. defend)
+    // yield instead of re-equipping a weapon and canceling the bite mid-animation.
     api.context.updateAutonomy({ reflexEngaged: true })
     try {
       await bot.equip(item, 'hand')
+      if (!isCurrent())
+        return
       await bot.consume()
     }
     finally {
-      api.context.updateAutonomy({ reflexEngaged: false })
+      if (isCurrent())
+        api.context.updateAutonomy({ reflexEngaged: false })
     }
   },
 }

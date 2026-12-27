@@ -14,12 +14,16 @@ const PLANKS_PER_LOG = 4
 const STICKS_PER_PLANK = 2
 const logger = useLogger()
 
-export async function ensureCraftingTable(mineflayer: Mineflayer): Promise<boolean> {
+export async function ensureCraftingTable(mineflayer: Mineflayer, options?: EnsureOptions): Promise<boolean> {
   logger.log('Bot: Checking for a crafting table...')
+  if (options?.signal?.aborted)
+    throw new ActionError('INTERRUPTED', 'Interrupted while ensuring crafting table')
   if (getItemCount(mineflayer, 'crafting_table') > 0)
     return true
 
-  await ensurePlanks(mineflayer, 4)
+  await ensurePlanks(mineflayer, 4, options)
+  if (options?.signal?.aborted)
+    throw new ActionError('INTERRUPTED', 'Interrupted while ensuring crafting table')
   const result = await craftRecipe(mineflayer, 'crafting_table', 1)
   if (result)
     return true
@@ -28,92 +32,137 @@ export async function ensureCraftingTable(mineflayer: Mineflayer): Promise<boole
 }
 
 // Helper function to ensure a specific amount of planks
-export async function ensurePlanks(mineflayer: Mineflayer, neededAmount: number): Promise<boolean> {
-  logger.log('Bot: Checking for planks...')
+export async function ensurePlanks(
+  mineflayer: Mineflayer,
+  neededAmount: number,
+  options?: EnsureOptions,
+): Promise<boolean> {
+  const externalSignal = options?.signal
+  const localAbort = new AbortController()
+  if (externalSignal?.aborted)
+    localAbort.abort()
 
-  let planksCount = getItemCount(mineflayer, 'planks')
-
-  if (neededAmount <= planksCount) {
-    logger.log('Bot: Have enough planks.')
-    return true
+  const onInterrupt = () => {
+    localAbort.abort()
   }
 
-  const maxRetries = 3
-  let retries = 0
+  mineflayer.once?.('interrupt', onInterrupt)
+  externalSignal?.addEventListener('abort', onInterrupt, { once: true })
 
-  while (neededAmount > planksCount && retries < maxRetries) {
-    retries++
-    const logsNeeded = Math.ceil((neededAmount - planksCount) / PLANKS_PER_LOG)
+  try {
+    if (localAbort.signal.aborted)
+      throw new ActionError('INTERRUPTED', 'Interrupted while ensuring planks')
 
-    // Get all available log types in inventory
-    const availableLogs = mineflayer.bot.inventory
-      .items()
-      .filter(item => item.name.includes('log'))
+    logger.log('Bot: Checking for planks...')
 
-    // If no logs available, gather more wood
-    if (availableLogs.length === 0) {
-      logger.log(`Bot: Not enough logs. Gathering ${logsNeeded} logs.`)
-      try {
-        await gatherWood(mineflayer, logsNeeded, 80)
-      }
-      catch (error) {
-        throw new ActionError('RESOURCE_MISSING', 'Could not gather wood', { item: 'log', count: logsNeeded, originalError: error })
-      }
+    let planksCount = getItemCount(mineflayer, 'planks')
 
-      // Check if we actually got wood
-      const newLogs = mineflayer.bot.inventory.items().filter(item => item.name.includes('log'))
-      if (newLogs.length === 0) {
-        throw new ActionError('RESOURCE_MISSING', 'Gathered wood but inventory still empty of logs', { item: 'log' })
-      }
-      // Continue to next iteration to craft
-      continue
+    if (neededAmount <= planksCount) {
+      logger.log('Bot: Have enough planks.')
+      return true
     }
 
-    // Iterate over each log type to craft planks
-    let anyCrafted = false
-    for (const log of availableLogs) {
-      const logType = log.name.replace('_log', '') // Get log type without "_log" suffix
-      const logsToCraft = Math.min(log.count, logsNeeded)
+    const maxRetries = 3
+    let retries = 0
 
-      logger.log(`Trying to make ${logsToCraft * PLANKS_PER_LOG} ${logType}_planks`)
+    while (neededAmount > planksCount && retries < maxRetries && !localAbort.signal.aborted) {
+      retries++
+      const logsNeeded = Math.ceil((neededAmount - planksCount) / PLANKS_PER_LOG)
 
-      const crafted = await craftRecipe(
-        mineflayer,
-        `${logType}_planks`,
-        logsToCraft,
-      )
+      // Get all available log types in inventory
+      const availableLogs = mineflayer.bot.inventory
+        .items()
+        .filter(item => item.name.includes('log'))
 
-      if (crafted) {
-        planksCount = getItemCount(mineflayer, 'planks')
-        mineflayer.bot.chat(`I have crafted ${logsToCraft * PLANKS_PER_LOG} ${logType} planks.`)
-        anyCrafted = true
+      // If no logs available, gather more wood
+      if (availableLogs.length === 0) {
+        logger.log(`Bot: Not enough logs. Gathering ${logsNeeded} logs.`)
+        try {
+          await gatherWood(mineflayer, logsNeeded, 80, { signal: localAbort.signal })
+        }
+        catch (error) {
+          if (localAbort.signal.aborted || (error instanceof ActionError && error.code === 'INTERRUPTED'))
+            throw new ActionError('INTERRUPTED', 'Interrupted while gathering wood for planks', { item: 'log', count: logsNeeded, originalError: error })
+          throw new ActionError('RESOURCE_MISSING', 'Could not gather wood', { item: 'log', count: logsNeeded, originalError: error })
+        }
+
+        if (localAbort.signal.aborted)
+          throw new ActionError('INTERRUPTED', 'Interrupted while ensuring planks')
+
+        // Check if we actually got wood
+        const newLogs = mineflayer.bot.inventory.items().filter(item => item.name.includes('log'))
+        if (newLogs.length === 0) {
+          throw new ActionError('RESOURCE_MISSING', 'Gathered wood but inventory still empty of logs', { item: 'log' })
+        }
+        // Continue to next iteration to craft
+        continue
       }
-      else {
-        // If we have logs but failed to craft planks, it might be due to full inventory or other issues
-        logger.error(`Bot: Failed to craft ${logType} planks.`)
+
+      // Iterate over each log type to craft planks
+      let anyCrafted = false
+      for (const log of availableLogs) {
+        if (localAbort.signal.aborted)
+          throw new ActionError('INTERRUPTED', 'Interrupted while ensuring planks')
+
+        const logType = log.name.replace('_log', '') // Get log type without "_log" suffix
+        const logsToCraft = Math.min(log.count, logsNeeded)
+
+        logger.log(`Trying to make ${logsToCraft * PLANKS_PER_LOG} ${logType}_planks`)
+
+        const crafted = await craftRecipe(
+          mineflayer,
+          `${logType}_planks`,
+          logsToCraft,
+        )
+        if (localAbort.signal.aborted)
+          throw new ActionError('INTERRUPTED', 'Interrupted while ensuring planks')
+
+        if (crafted) {
+          planksCount = getItemCount(mineflayer, 'planks')
+          mineflayer.bot.chat(`I have crafted ${logsToCraft * PLANKS_PER_LOG} ${logType} planks.`)
+          anyCrafted = true
+        }
+        else {
+          // If we have logs but failed to craft planks, it might be due to full inventory or other issues
+          logger.error(`Bot: Failed to craft ${logType} planks.`)
+        }
+
+        // Check if we have enough planks after crafting
+        if (planksCount >= neededAmount)
+          break
       }
 
-      // Check if we have enough planks after crafting
-      if (planksCount >= neededAmount)
-        break
+      if (!anyCrafted && availableLogs.length > 0) {
+        // We had logs but couldn't craft anything? That's a problem.
+        throw new ActionError('CRAFTING_FAILED', 'Has logs but failed to craft planks', { availableLogs: availableLogs.map(l => l.name) })
+      }
     }
 
-    if (!anyCrafted && availableLogs.length > 0) {
-      // We had logs but couldn't craft anything? That's a problem.
-      throw new ActionError('CRAFTING_FAILED', 'Has logs but failed to craft planks', { availableLogs: availableLogs.map(l => l.name) })
+    if (localAbort.signal.aborted)
+      throw new ActionError('INTERRUPTED', 'Interrupted while ensuring planks')
+
+    if (planksCount >= neededAmount) {
+      return true
     }
+
+    throw new ActionError('RESOURCE_MISSING', 'Failed to ensure enough planks after retries', { needed: neededAmount, current: planksCount })
   }
-
-  if (planksCount >= neededAmount) {
-    return true
+  finally {
+    mineflayer.off?.('interrupt', onInterrupt)
+    externalSignal?.removeEventListener('abort', onInterrupt)
   }
-
-  throw new ActionError('RESOURCE_MISSING', 'Failed to ensure enough planks after retries', { needed: neededAmount, current: planksCount })
 }
 
 // Helper function to ensure a specific amount of sticks
-export async function ensureSticks(mineflayer: Mineflayer, neededAmount: number): Promise<boolean> {
+export async function ensureSticks(
+  mineflayer: Mineflayer,
+  neededAmount: number,
+  options?: EnsureOptions,
+): Promise<boolean> {
   logger.log('Bot: Checking for sticks...')
+
+  if (options?.signal?.aborted)
+    throw new ActionError('INTERRUPTED', 'Interrupted while ensuring sticks')
 
   let sticksCount = getItemCount(mineflayer, 'stick')
 
@@ -126,6 +175,8 @@ export async function ensureSticks(mineflayer: Mineflayer, neededAmount: number)
   let retries = 0
 
   while (neededAmount > sticksCount && retries < maxRetries) {
+    if (options?.signal?.aborted)
+      throw new ActionError('INTERRUPTED', 'Interrupted while ensuring sticks')
     retries++
     const planksCount = getItemCount(mineflayer, 'planks')
     const planksNeeded = Math.max(
@@ -142,19 +193,26 @@ export async function ensureSticks(mineflayer: Mineflayer, neededAmount: number)
           throw new ActionError('CRAFTING_FAILED', 'No recipe for sticks found')
         }
         await mineflayer.bot.craft(recipe, Math.ceil((neededAmount - sticksCount) / 4)) // Crafting usually gives 4 sticks
+        if (options?.signal?.aborted)
+          throw new ActionError('INTERRUPTED', 'Interrupted while ensuring sticks')
         sticksCount = getItemCount(mineflayer, 'stick')
         mineflayer.bot.chat(`I have made sticks.`)
       }
       catch (err) {
+        if (options?.signal?.aborted || (err instanceof ActionError && err.code === 'INTERRUPTED'))
+          throw new ActionError('INTERRUPTED', 'Interrupted while crafting sticks', { error: err })
         logger.withError(err).error('Bot: Failed to craft sticks.')
         throw new ActionError('CRAFTING_FAILED', 'Failed to craft sticks', { error: err })
       }
     }
     else {
-      await ensurePlanks(mineflayer, planksNeeded)
+      await ensurePlanks(mineflayer, planksNeeded, options)
     }
     sticksCount = getItemCount(mineflayer, 'stick')
   }
+
+  if (options?.signal?.aborted)
+    throw new ActionError('INTERRUPTED', 'Interrupted while ensuring sticks')
 
   if (sticksCount >= neededAmount)
     return true
@@ -261,6 +319,10 @@ export async function ensureCampfire(mineflayer: Mineflayer): Promise<boolean> {
   return true
 }
 
+export interface EnsureOptions {
+  signal?: AbortSignal
+}
+
 async function ensureMined(
   mineflayer: Mineflayer,
   itemName: string,
@@ -268,41 +330,91 @@ async function ensureMined(
   requiredCount: number,
   maxDistance: number,
   moveAwayOnEmpty: boolean,
+  options?: EnsureOptions,
 ): Promise<boolean> {
-  let count = getItemCount(mineflayer, itemName)
-  let retries = 0
-  const maxRetries = 3
+  const externalSignal = options?.signal
+  const localAbort = new AbortController()
+  if (externalSignal?.aborted)
+    localAbort.abort()
 
-  while (count < requiredCount && retries < maxRetries) {
-    retries++
-    logger.log(`Bot: Gathering more ${itemName}...`)
-    try {
-      const collected = await collectBlock(mineflayer, blockType, requiredCount - count, maxDistance)
-      if (collected <= 0 && moveAwayOnEmpty)
-        await moveAway(mineflayer, 10)
-    }
-    catch (err: unknown) {
-      if (err instanceof Error && err.message.includes('right tools'))
-        await ensurePickaxe(mineflayer)
-      else
-        throw new ActionError('RESOURCE_MISSING', `Error collecting ${itemName}`, { error: err })
-    }
-    count = getItemCount(mineflayer, itemName)
+  const onInterrupt = () => {
+    localAbort.abort()
   }
 
-  if (count >= requiredCount)
-    return true
-  throw new ActionError('RESOURCE_MISSING', `Could not gather enough ${itemName}`, { required: requiredCount, current: count })
+  mineflayer.once?.('interrupt', onInterrupt)
+  externalSignal?.addEventListener('abort', onInterrupt, { once: true })
+
+  try {
+    if (localAbort.signal.aborted)
+      throw new ActionError('INTERRUPTED', `Interrupted while gathering ${itemName}`)
+
+    let count = getItemCount(mineflayer, itemName)
+    let retries = 0
+    const maxRetries = 3
+
+    while (count < requiredCount && retries < maxRetries && !localAbort.signal.aborted) {
+      retries++
+      logger.log(`Bot: Gathering more ${itemName}...`)
+      try {
+        const collected = await collectBlock(mineflayer, blockType, requiredCount - count, maxDistance, {
+          signal: localAbort.signal,
+        })
+        if (localAbort.signal.aborted)
+          throw new ActionError('INTERRUPTED', `Interrupted while gathering ${itemName}`)
+
+        if (collected <= 0 && moveAwayOnEmpty) {
+          await moveAway(mineflayer, 10)
+          if (localAbort.signal.aborted)
+            throw new ActionError('INTERRUPTED', `Interrupted while gathering ${itemName}`)
+        }
+      }
+      catch (err: unknown) {
+        if (localAbort.signal.aborted || (err instanceof ActionError && err.code === 'INTERRUPTED'))
+          throw new ActionError('INTERRUPTED', `Interrupted while gathering ${itemName}`, { error: err })
+
+        if (err instanceof Error && err.message.includes('right tools')) {
+          await ensurePickaxe(mineflayer, 1, { signal: localAbort.signal })
+          if (localAbort.signal.aborted)
+            throw new ActionError('INTERRUPTED', `Interrupted while gathering ${itemName}`)
+        }
+        else {
+          throw new ActionError('RESOURCE_MISSING', `Error collecting ${itemName}`, { error: err })
+        }
+      }
+      count = getItemCount(mineflayer, itemName)
+    }
+
+    if (localAbort.signal.aborted)
+      throw new ActionError('INTERRUPTED', `Interrupted while gathering ${itemName}`)
+
+    if (count >= requiredCount)
+      return true
+    throw new ActionError('RESOURCE_MISSING', `Could not gather enough ${itemName}`, { required: requiredCount, current: count })
+  }
+  finally {
+    mineflayer.off?.('interrupt', onInterrupt)
+    externalSignal?.removeEventListener('abort', onInterrupt)
+  }
 }
 
-export async function ensureCobblestone(mineflayer: Mineflayer, requiredCobblestone: number, maxDistance: number = 4): Promise<boolean> {
+export async function ensureCobblestone(
+  mineflayer: Mineflayer,
+  requiredCobblestone: number,
+  maxDistance: number = 4,
+  options?: EnsureOptions,
+): Promise<boolean> {
   logger.log('Bot: Checking for cobblestone...')
-  return ensureMined(mineflayer, 'cobblestone', 'stone', requiredCobblestone, maxDistance, true)
+  return ensureMined(mineflayer, 'cobblestone', 'stone', requiredCobblestone, maxDistance, true, options)
 }
 
-export async function ensureCoal(mineflayer: Mineflayer, neededAmount: number, maxDistance: number = 4): Promise<boolean> {
+export async function ensureCoal(
+  mineflayer: Mineflayer,
+  neededAmount: number,
+  maxDistance: number = 4,
+  options?: EnsureOptions,
+): Promise<boolean> {
   logger.log('Bot: Checking for coal...')
-  return ensureMined(mineflayer, 'coal', 'coal_ore', neededAmount, maxDistance, false)
+  return ensureMined(mineflayer, 'coal', 'coal_ore', neededAmount, maxDistance, false, options)
 }
 
 // Define the valid tool types as a union type
@@ -336,8 +448,16 @@ export function materialsForTool(tool: ToolType): number {
 }
 
 // Helper function to ensure a specific tool, checking from best materials to wood
-async function ensureTool(mineflayer: Mineflayer, toolType: ToolType, quantity: number = 1): Promise<boolean> {
+async function ensureTool(
+  mineflayer: Mineflayer,
+  toolType: ToolType,
+  quantity: number = 1,
+  options?: EnsureOptions,
+): Promise<boolean> {
   logger.log(`Bot: Checking for ${quantity} ${toolType}(s)...`)
+
+  if (options?.signal?.aborted)
+    throw new ActionError('INTERRUPTED', `Interrupted while ensuring ${toolType}`)
 
   let toolCount = mineflayer.bot.inventory
     .items()
@@ -350,14 +470,16 @@ async function ensureTool(mineflayer: Mineflayer, toolType: ToolType, quantity: 
 
   // Iterate over the tool materials from best (diamond) to worst (wooden)
   for (const material of TOOLS_MATERIALS) {
+    if (options?.signal?.aborted)
+      throw new ActionError('INTERRUPTED', `Interrupted while ensuring ${toolType}`)
     const toolRecipe = `${material}_${toolType}`
     const neededMaterials = materialsForTool(toolType)
     const hasResources = await hasResourcesForTool(mineflayer, material, neededMaterials)
 
     if (hasResources) {
       try {
-        await ensureCraftingTable(mineflayer)
-        await ensureSticks(mineflayer, 2)
+        await ensureCraftingTable(mineflayer, options)
+        await ensureSticks(mineflayer, 2, options)
 
         const crafted = await craftRecipe(mineflayer, toolRecipe, 1)
         if (crafted) {
@@ -368,6 +490,8 @@ async function ensureTool(mineflayer: Mineflayer, toolType: ToolType, quantity: 
         }
       }
       catch (err) {
+        if (options?.signal?.aborted || (err instanceof ActionError && err.code === 'INTERRUPTED'))
+          throw new ActionError('INTERRUPTED', `Interrupted while ensuring ${toolType}`, { error: err })
         if (err instanceof ActionError && err.code === 'RESOURCE_MISSING') {
           // Just fall through to next material if resources missing
         }
@@ -380,14 +504,16 @@ async function ensureTool(mineflayer: Mineflayer, toolType: ToolType, quantity: 
       // Last resort: make wooden tools
       // This will try to gather wood if needed, or throw if it fails
       try {
-        await ensurePlanks(mineflayer, 4)
-        await ensureCraftingTable(mineflayer)
-        await ensureSticks(mineflayer, 2)
+        await ensurePlanks(mineflayer, 4, options)
+        await ensureCraftingTable(mineflayer, options)
+        await ensureSticks(mineflayer, 2, options)
         const crafted = await craftRecipe(mineflayer, `wooden_${toolType}`, 1)
         if (crafted)
           return true
       }
       catch (err) {
+        if (options?.signal?.aborted || (err instanceof ActionError && err.code === 'INTERRUPTED'))
+          throw new ActionError('INTERRUPTED', `Interrupted while ensuring ${toolType}`, { error: err })
         throw new ActionError('CRAFTING_FAILED', `Could not craft any ${toolType}`, { error: err })
       }
     }
@@ -418,8 +544,8 @@ export async function hasResourcesForTool(
   }
 }
 
-export function ensurePickaxe(mineflayer: Mineflayer, quantity: number = 1): Promise<boolean> {
-  return ensureTool(mineflayer, 'pickaxe', quantity)
+export function ensurePickaxe(mineflayer: Mineflayer, quantity: number = 1, options?: EnsureOptions): Promise<boolean> {
+  return ensureTool(mineflayer, 'pickaxe', quantity, options)
 }
 
 export function ensureSword(mineflayer: Mineflayer, quantity: number = 1): Promise<boolean> {

@@ -90,7 +90,8 @@ export class Mineflayer extends EventEmitter<EventHandlers> {
     this.logger.withFields({ reason }).log('Interrupt requested')
 
     try {
-      ;(this.bot).pathfinder?.stop?.()
+      // setGoal(null) cancels the route immediately and avoids leaving stopPathing latched for the next goal.
+      ;(this.bot).pathfinder?.setGoal?.(null)
     }
     catch { }
 

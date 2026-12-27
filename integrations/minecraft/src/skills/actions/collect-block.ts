@@ -24,108 +24,160 @@ export async function collectBlock(
   blockType: string,
   num = 1,
   range = 16,
+  options?: { signal?: AbortSignal },
 ): Promise<number> {
   if (num < 1) {
     logger.log(`Invalid number of blocks to collect: ${num}.`)
     return 0
   }
 
+  const externalSignal = options?.signal
+  const localAbort = new AbortController()
+  if (externalSignal?.aborted)
+    localAbort.abort()
+
+  const onInterrupt = () => {
+    localAbort.abort()
+  }
+
+  mineflayer.once?.('interrupt', onInterrupt)
+  externalSignal?.addEventListener('abort', onInterrupt, { once: true })
+
   const normalizedBlockType = blockType.trim().toLowerCase()
   const blockTypes = new Set(expandCollectibleBlockAliases(normalizedBlockType))
 
+  // A failed vein can contain many adjacent targets behind the same obstacle.
+  const blocked = new Set<string>()
+  const maxFailures = 2
+  let failures = 0
   let collected = 0
 
-  while (collected < num) {
-    const blocks = getNearestBlocks(mineflayer, [...blockTypes], range)
+  try {
+    while (collected < num && failures < maxFailures && !localAbort.signal.aborted) {
+      const blocks = getNearestBlocks(mineflayer, [...blockTypes], range, blocked.size + 1)
+      const block = blocks.find(candidate => !blocked.has(candidate.position.toString()))
 
-    if (blocks.length === 0) {
-      if (collected === 0)
-        logger.log(`No ${blockType} nearby to collect.`)
-      else logger.log(`No more ${blockType} nearby to collect.`)
-      break
-    }
-
-    const block = blocks[0]
-
-    try {
-      // Equip appropriate tool
-      if (mineflayer.bot.game.gameMode !== 'creative') {
-        await mineflayer.bot.tool.equipForBlock(block)
-        let itemId = mineflayer.bot.heldItem ? mineflayer.bot.heldItem.type : null
-        if (!block.canHarvest(itemId)) {
-          logger.log(`Don't have right tools to harvest ${block.name}.`)
-          if (block.name.includes('ore') || block.name.includes('stone')) {
-            await ensurePickaxe(mineflayer)
-            // Re-equip after crafting/ensuring tool and re-check harvestability.
-            await mineflayer.bot.tool.equipForBlock(block)
-            itemId = mineflayer.bot.heldItem ? mineflayer.bot.heldItem.type : null
-          }
-          if (!block.canHarvest(itemId)) {
-            throw new ActionError(
-              'RESOURCE_MISSING',
-              `Don't have right tools to harvest ${block.name}`,
-              { blockType: block.name },
-            )
-          }
-        }
-      }
-
-      // Implement vein mining
-      const veinBlocks = findVeinBlocks(mineflayer, block, 100, range, 1)
-
-      for (const veinBlock of veinBlocks) {
-        if (collected >= num)
-          break
-
-        // Move to the block using pathfinder
-        const goal = new pathfinder.goals.GoalGetToBlock(
-          veinBlock.position.x,
-          veinBlock.position.y,
-          veinBlock.position.z,
-        )
-        const navResult = await patchedGoto(mineflayer.bot, goal)
-        if (!navResult.ok) {
-          logger.log(`Failed to reach ${blockType} block: ${navResult.reason} — ${navResult.message}`)
-          continue
-        }
-
-        // Break the block and collect drops
-        await mineAndCollect(mineflayer, veinBlock)
-
-        collected++
-
-        // Check if inventory is full
-        if (mineflayer.bot.inventory.emptySlotCount() === 0) {
-          logger.log('Inventory is full, cannot collect more items.')
-          break
-        }
-      }
-    }
-    catch (err) {
-      logger.log(`Failed to collect ${blockType}: ${err}.`)
-      if (isMessagable(err) && err.message.includes('Digging aborted')) {
+      if (!block) {
+        if (collected === 0)
+          logger.log(`No ${blockType} nearby to collect.`)
+        else logger.log(`No more ${blockType} nearby to collect.`)
         break
       }
 
-      if (err instanceof ActionError && (err.code === 'CRAFTING_FAILED' || err.code === 'RESOURCE_MISSING')) {
-        // Don't get stuck in retry loop
-        throw err
+      try {
+        // Equip appropriate tool
+        if (mineflayer.bot.game.gameMode !== 'creative') {
+          await mineflayer.bot.tool.equipForBlock(block)
+          if (localAbort.signal.aborted)
+            return collected
+          let itemId = mineflayer.bot.heldItem ? mineflayer.bot.heldItem.type : null
+          if (!block.canHarvest(itemId)) {
+            logger.log(`Don't have right tools to harvest ${block.name}.`)
+            if (block.name.includes('ore') || block.name.includes('stone')) {
+              await ensurePickaxe(mineflayer, 1, { signal: localAbort.signal })
+              if (localAbort.signal.aborted)
+                return collected
+              // Re-equip after crafting/ensuring tool and re-check harvestability.
+              await mineflayer.bot.tool.equipForBlock(block)
+              if (localAbort.signal.aborted)
+                return collected
+              itemId = mineflayer.bot.heldItem ? mineflayer.bot.heldItem.type : null
+            }
+            if (!block.canHarvest(itemId)) {
+              throw new ActionError(
+                'RESOURCE_MISSING',
+                `Don't have right tools to harvest ${block.name}`,
+                { blockType: block.name },
+              )
+            }
+          }
+        }
+
+        // Implement vein mining
+        const veinBlocks = findVeinBlocks(mineflayer, block, 100, range, 1)
+
+        for (const veinBlock of veinBlocks) {
+          if (collected >= num || localAbort.signal.aborted)
+            break
+
+          const key = veinBlock.position.toString()
+          if (blocked.has(key))
+            continue
+
+          // Move to the block using pathfinder
+          const goal = new pathfinder.goals.GoalGetToBlock(
+            veinBlock.position.x,
+            veinBlock.position.y,
+            veinBlock.position.z,
+          )
+          const navResult = await patchedGoto(mineflayer.bot, goal)
+          if (localAbort.signal.aborted)
+            return collected
+          if (!navResult.ok) {
+            logger.log(`Failed to reach ${blockType} block: ${navResult.reason} - ${navResult.message}`)
+            if (navResult.reason === 'interrupted')
+              return collected
+            blocked.add(key)
+            failures++
+            if (failures >= maxFailures)
+              break
+            continue
+          }
+
+          // Break the block and collect drops
+          const completed = await mineAndCollect(mineflayer, veinBlock, localAbort.signal)
+          if (!completed || localAbort.signal.aborted)
+            return collected
+
+          failures = 0
+          collected++
+
+          // Check if inventory is full
+          if (mineflayer.bot.inventory.emptySlotCount() === 0) {
+            logger.log('Inventory is full, cannot collect more items.')
+            return collected
+          }
+        }
       }
+      catch (err) {
+        if (localAbort.signal.aborted)
+          return collected
 
-      continue
+        logger.log(`Failed to collect ${blockType}: ${err}.`)
+        if (isMessagable(err) && err.message.includes('Digging aborted')) {
+          break
+        }
+
+        if (err instanceof ActionError && (err.code === 'CRAFTING_FAILED' || err.code === 'RESOURCE_MISSING')) {
+          // Don't get stuck in retry loop
+          throw err
+        }
+
+        if (err instanceof ActionError && err.code === 'INTERRUPTED')
+          return collected
+        failures++
+      }
     }
-  }
 
-  logger.log(`Collected ${collected} ${blockType}(s).`)
-  return collected
+    logger.log(`Collected ${collected} ${blockType}(s).`)
+    return collected
+  }
+  finally {
+    mineflayer.off?.('interrupt', onInterrupt)
+    externalSignal?.removeEventListener('abort', onInterrupt)
+  }
 }
 
 // Helper function to mine a block and collect drops
-async function mineAndCollect(mineflayer: Mineflayer, block: Block): Promise<void> {
+async function mineAndCollect(mineflayer: Mineflayer, block: Block, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted)
+    return false
   // Break the block
-  await breakBlockAt(mineflayer, block.position.x, block.position.y, block.position.z)
+  await breakBlockAt(mineflayer, block.position.x, block.position.y, block.position.z, { signal })
+  if (signal.aborted)
+    return false
   // Use your existing function to pick up nearby items
-  await pickupNearbyItems(mineflayer, 5)
+  return pickupNearbyItems(mineflayer, 5, { signal })
 }
 
 // Function to find connected blocks (vein mining)

@@ -1,4 +1,5 @@
 import type { Action } from '../../libs/mineflayer'
+import type { MineflayerWithAgents } from '../types'
 
 import { Vec3 } from 'vec3'
 import { z } from 'zod'
@@ -7,6 +8,7 @@ import { matchesBlockAlias } from '../../skills/actions/block-type-normalizer'
 import { collectBlock } from '../../skills/actions/collect-block'
 import { discard, equip, putInChest, takeFromChest } from '../../skills/actions/inventory'
 import { activateNearestBlock, breakBlockAt, placeBlock } from '../../skills/actions/world-interactions'
+import { explore } from '../../skills/exploration'
 import { ActionError } from '../../utils/errors'
 import { describeRecipePlan } from '../../utils/recipe-planner'
 
@@ -66,7 +68,7 @@ export const actionsList: Action[] = [
   },
   {
     name: 'goToPlayer',
-    description: 'Go to the given player.',
+    description: 'Visit a player once. For continuous movement with a player, use followPlayer.',
     execution: 'async',
     schema: z.object({
       player_name: z.string().describe('The name of the player to go to.'),
@@ -83,6 +85,8 @@ export const actionsList: Action[] = [
       const distanceToTargetBefore = targetStart ? selfStart.distanceTo(targetStart) : null
 
       const result = await skills.goToPlayer(mineflayer, player_name, closeness)
+      if (!result.ok)
+        throw new ActionError('NAVIGATION_FAILED', result.message, { reason: result.reason })
 
       const selfEnd = cloneVec3(mineflayer.bot.entity.position)
       const targetEnd = getPlayerPos()
@@ -113,7 +117,7 @@ export const actionsList: Action[] = [
       follow_dist: z.number().describe('The distance to follow from.').min(0),
     }),
     perform: mineflayer => (player_name: string, follow_dist: number) => {
-      const reflexManager = (mineflayer as any).reflexManager
+      const reflexManager = (mineflayer as MineflayerWithAgents).reflexManager
       if (!reflexManager || typeof reflexManager.setFollowTarget !== 'function')
         throw new Error('Reflex follow manager is unavailable')
 
@@ -128,13 +132,25 @@ export const actionsList: Action[] = [
     readonly: true,
     schema: z.object({}),
     perform: mineflayer => () => {
-      const reflexManager = (mineflayer as any).reflexManager
+      const reflexManager = (mineflayer as MineflayerWithAgents).reflexManager
       if (!reflexManager || typeof reflexManager.clearFollowTarget !== 'function')
         throw new Error('Reflex follow manager is unavailable')
 
       reflexManager.clearFollowTarget()
       return 'Auto-follow disabled'
     },
+  },
+  {
+    name: 'explore',
+    description: 'Walk across terrain without digging. Scan for a target while moving. Stop at the first match or after at most 48 blocks.',
+    execution: 'async',
+    followControl: 'detach',
+    schema: z.object({
+      dx: z.number().describe('Relative eastward offset in blocks. Negative goes west.'),
+      dz: z.number().describe('Relative southward offset in blocks. Negative goes north.'),
+      target: z.string().trim().min(1).optional().describe('Block or mob name. Use log for any tree.'),
+    }),
+    perform: mineflayer => (dx: number, dz: number, target?: string) => explore(mineflayer.bot, dx, dz, target),
   },
   {
     name: 'goToCoordinate',
@@ -153,6 +169,8 @@ export const actionsList: Action[] = [
       const distanceToTargetBefore = selfStart.distanceTo(targetVec)
 
       const result = await skills.goToPosition(mineflayer, x, y, z, closeness)
+      if (!result.ok)
+        throw new ActionError('NAVIGATION_FAILED', result.message, { reason: result.reason })
 
       const selfEnd = cloneVec3(mineflayer.bot.entity.position)
       const distanceToTargetAfter = selfEnd.distanceTo(targetVec)
@@ -254,17 +272,14 @@ export const actionsList: Action[] = [
     name: 'collectBlocks',
     description: 'Automatically collect the nearest blocks of a given type.',
     execution: 'async',
-    // NOTICE: detach auto-follow before mining. The idle auto-follow reflex drives the same
-    // mineflayer pathfinder as digging; if left attached it periodically re-points the bot at the
-    // followed player, which both cancels navigation to the ore ("Path was stopped") and aborts the
-    // in-progress bot.dig ("Digging aborted"), producing the stutter of repeated half-digs.
+    // Following competes for the same pathfinder and can interrupt a dig before the block breaks.
     followControl: 'detach',
     schema: z.object({
       type: z.string().describe('The block type to collect.'),
       num: z.number().int().describe('The number of blocks to collect.').min(1),
     }),
-    perform: mineflayer => async (type: string, num: number) => {
-      const collected = await collectBlock(mineflayer, type, num)
+    perform: (mineflayer, context) => async (type: string, num: number) => {
+      const collected = await collectBlock(mineflayer, type, num, 16, { signal: context?.signal })
       if (collected <= 0) {
         throw new ActionError('RESOURCE_MISSING', `Failed to collect any ${type}`, { type, requested: num, collected })
       }
@@ -361,8 +376,8 @@ export const actionsList: Action[] = [
     schema: z.object({
       type: z.string().describe('The type of entity to attack.'),
     }),
-    perform: mineflayer => async (type: string) => {
-      await skills.attackNearest(mineflayer, type, true)
+    perform: (mineflayer, context) => async (type: string) => {
+      await skills.attackNearest(mineflayer, type, true, { signal: context?.signal })
       return `Attacked nearest [${type}]`
     },
   },
@@ -373,12 +388,12 @@ export const actionsList: Action[] = [
     schema: z.object({
       player_name: z.string().describe('The name of the player to attack.'),
     }),
-    perform: mineflayer => async (player_name: string) => {
+    perform: (mineflayer, context) => async (player_name: string) => {
       const player = mineflayer.bot.players[player_name]?.entity
       if (!player) {
         throw new ActionError('TARGET_NOT_FOUND', `Could not find player ${player_name}`, { playerName: player_name })
       }
-      await skills.attackEntity(mineflayer, player, true)
+      await skills.attackEntity(mineflayer, player, true, { signal: context?.signal })
       return `Attacked player [${player_name}]`
     },
   },
