@@ -4,12 +4,19 @@ import type { CognitiveEngineOptions, MineflayerWithAgents } from './types'
 import { config } from '../composables/config'
 import { DebugService } from '../debug'
 import { McpReplServer } from '../debug/mcp-repl-server'
-import { ChatMessageHandler } from '../libs/mineflayer'
+import {
+  ChatMessageHandler,
+  isAuthorizedMasterUsername,
+  parseAuthorizedChatControlCommand,
+  parseCommand,
+  sendBotChat,
+} from '../libs/mineflayer'
 import { createAgentContainer } from './container'
 
 export function CognitiveEngine(options: CognitiveEngineOptions): MineflayerPlugin {
   let container: ReturnType<typeof createAgentContainer>
   let spawnHandler: (() => void) | null = null
+  let chatListener: ((username: string, message: string) => void) | null = null
   let mcpReplServer: McpReplServer | null = null
   let started = false
 
@@ -98,19 +105,30 @@ export function CognitiveEngine(options: CognitiveEngineOptions): MineflayerPlug
 
         // Set message handling via EventBus
         const chatHandler = new ChatMessageHandler(bot.username)
-        bot.bot.on('chat', (username, message) => {
+        chatListener = (username, message) => {
           if (chatHandler.isBotMessage(username)) {
             // The bot's own chat line — it must not react to its own messages.
             return
           }
 
-          if (message.trim().toLowerCase() === '!pause') {
-            const paused = brain.togglePaused()
-            bot.bot.chat(`[debug] Cognitive engine ${paused ? 'paused' : 'resumed'} (by ${username}).`)
+          const controlCommand = parseAuthorizedChatControlCommand(username, message, config.bot.masterUsername)
+          if (controlCommand) {
+            const paused = brain.setPaused(controlCommand.kind === 'pause')
+            sendBotChat(
+              bot,
+              `[debug] Cognitive engine ${paused ? 'paused' : 'resumed'} (by ${username}).`,
+              { priority: 'urgent' },
+            )
             return
           }
 
-          // Bridge chat directly into EventBus as a signal so Reflex can react to it.
+          const isMaster = isAuthorizedMasterUsername(username, config.bot.masterUsername)
+          if (parseCommand(username, message).isCommand && isMaster) {
+            // Authorized `#` commands are executed by Mineflayer's command chat handler.
+            return
+          }
+
+          // Bridge chat directly into EventBus as external data so Reflex/Brain can inspect sender trust.
           eventBus.emit({
             type: 'signal:chat_message',
             payload: Object.freeze({
@@ -122,6 +140,8 @@ export function CognitiveEngine(options: CognitiveEngineOptions): MineflayerPlug
               metadata: {
                 username,
                 message,
+                isMaster,
+                trust: isMaster ? 'master' : 'external',
               },
             }),
             source: {
@@ -131,7 +151,8 @@ export function CognitiveEngine(options: CognitiveEngineOptions): MineflayerPlug
           })
 
           // Chat is handled via signal:chat_message only; no extra perception emission needed.
-        })
+        }
+        bot.bot.on('chat', chatListener)
       }
 
       if (bot.bot.entity) {
@@ -174,9 +195,11 @@ export function CognitiveEngine(options: CognitiveEngineOptions): MineflayerPlug
         bot.bot.off('spawn', spawnHandler)
         spawnHandler = null
       }
+      if (chatListener) {
+        bot.bot.off('chat', chatListener)
+        chatListener = null
+      }
       started = false
-
-      bot.bot.removeAllListeners('chat')
     },
   }
 }

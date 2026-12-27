@@ -1,6 +1,8 @@
 import type { Action } from '../../libs/mineflayer/action'
+import type { BodyControlAuthorityResult } from '../../libs/mineflayer/control-authority'
 import type { Mineflayer } from '../../libs/mineflayer/core'
 import type { ActionInstruction } from '../action/types'
+import type { ReflexManager } from '../reflex/reflex-manager'
 import type { BotEvent } from '../types'
 import type {
   ActionRuntimeResult,
@@ -14,8 +16,9 @@ import type { PatternRuntime } from './patterns/types'
 import { inspect } from 'node:util'
 
 import { errorMessageFrom } from '@moeru/std'
-import { Vec3 } from 'vec3'
 
+import { validateBotCall } from '../../libs/mineflayer/control-authority'
+import { isInHazard } from '../reflex/behaviors/escape-hazard'
 import { executeSandboxWorker } from './js-planner-sandbox-runner'
 import { createQueryRuntime } from './query-dsl'
 
@@ -480,6 +483,7 @@ export interface RuntimeGlobals {
   setNoActionBudget?: (value: number) => { ok: true, remaining: number, default: number, max: number }
   getNoActionBudget?: () => { remaining: number, default: number, max: number }
   forgetConversation?: () => { ok: true, cleared: string[] }
+  checkBodyControlAuthority?: () => BodyControlAuthorityResult
   notifyAiri?: (headline: string, note?: string, urgency?: 'immediate' | 'soon' | 'later') => void
   updateAiriContext?: (text: string, hints?: string[], lane?: string) => void
   history?: unknown
@@ -542,68 +546,53 @@ function copyForIsolate<T>(value: T): T {
   return deepFreeze(cloneStructured(value))
 }
 
-// NOTICE:
-// `bot`/`mineflayer` are live socket-backed objects that cannot cross the sandbox
-// boundary, so they are exposed to scripts only through the `botCall` bridge below.
-// This denylist blocks methods that would tear down the connection or hijack the
-// event bus; everything else on the bot is allowed (open-by-default).
-const BOT_METHOD_DENYLIST = new Set([
-  'end',
-  'quit',
-  'on',
-  'once',
-  'off',
-  'addListener',
-  'removeListener',
-  'removeAllListeners',
-  'emit',
-])
-
-/**
- * Marshals one `botCall` argument from sandbox-serializable data into the value the
- * mineflayer API expects.
- *
- * Before:
- * - `{ x: 1, y: 2, z: 3 }`
- *
- * After:
- * - `Vec3(1, 2, 3)`
- *
- * Non position-shaped values pass through unchanged.
- */
-function marshalBotArg(value: unknown): unknown {
-  if (value && typeof value === 'object' && !Array.isArray(value)) {
-    const record = value as Record<string, unknown>
-    if (typeof record.x === 'number' && typeof record.y === 'number' && typeof record.z === 'number')
-      return new Vec3(record.x, record.y, record.z)
+function assertBodyControlAllowed(
+  mineflayer: Mineflayer,
+  method: string,
+  globals: RuntimeGlobals,
+): void {
+  const authority = globals.checkBodyControlAuthority?.()
+  if (authority && !authority.allowed) {
+    const suffix = authority.detail ? ` (${authority.detail})` : ''
+    throw new Error(`botCall: body control method "${method}" denied: ${authority.reason}${suffix}`)
   }
-  return value
+
+  const reflexManager = 'reflexManager' in mineflayer
+    ? (mineflayer as { reflexManager?: Pick<ReflexManager, 'isDisconnected' | 'isReflexEngaged'> }).reflexManager
+    : undefined
+  if (reflexManager?.isDisconnected?.())
+    throw new Error(`botCall: body control method "${method}" denied: bot_disconnected`)
+  if (reflexManager?.isReflexEngaged?.())
+    throw new Error(`botCall: body control method "${method}" denied: reflex_preempted`)
+
+  if (isInHazard(mineflayer.bot as Parameters<typeof isInHazard>[0]))
+    throw new Error(`botCall: body control method "${method}" denied: hazard_escape`)
+
+  const actionQueue = globals.actionQueue as { executing?: unknown } | null | undefined
+  if (actionQueue && actionQueue.executing != null)
+    throw new Error(`botCall: body control method "${method}" denied: control_action_active`)
 }
 
 /**
- * Invokes a method on the live mineflayer bot on behalf of sandboxed script code.
- *
- * Use when:
- * - A script needs a low-level bot action that has no dedicated tool (e.g. `lookAt`).
- *
- * Expects:
- * - `method` is not in {@link BOT_METHOD_DENYLIST} and resolves to a bot function.
- * - `rawArgs` are sandbox-serializable; position-shaped args are marshaled to `Vec3`.
- *
- * Returns:
- * - The method's result, defensively cloned to a sandbox-safe value (or `null` when
- *   the result is a live object that cannot be serialized back).
+ * Invokes an allowlisted method on the live mineflayer bot on behalf of sandboxed script code.
+ * Enforces {@link BOT_CALL_ALLOWLIST}, argument validation, and body-control preemption checks.
  */
-async function callBotMethod(mineflayer: Mineflayer, method: string, rawArgs: unknown): Promise<unknown> {
-  if (BOT_METHOD_DENYLIST.has(method))
-    throw new Error(`botCall: method "${method}" is not allowed`)
+async function callBotMethod(
+  mineflayer: Mineflayer,
+  method: string,
+  rawArgs: unknown,
+  globals: RuntimeGlobals,
+): Promise<unknown> {
+  const { spec, args: callArgs } = validateBotCall(method, rawArgs)
+
+  if (spec.category === 'body_control')
+    assertBodyControlAllowed(mineflayer, method, globals)
 
   const bot = mineflayer.bot as unknown as Record<string, unknown>
   const fn = bot[method]
   if (typeof fn !== 'function')
     throw new TypeError(`botCall: bot.${method} is not a function`)
 
-  const callArgs = Array.isArray(rawArgs) ? rawArgs.map(marshalBotArg) : []
   const result = await (fn as (...a: unknown[]) => unknown).apply(bot, callArgs)
 
   try {
@@ -857,7 +846,7 @@ export class JavaScriptPlanner {
         const [method, rawArgs] = args
         if (typeof method !== 'string')
           throw new TypeError('botCall requires a method name')
-        return await callBotMethod(globals.mineflayer, method, rawArgs)
+        return await callBotMethod(globals.mineflayer, method, rawArgs, globals)
       }
 
       case 'patterns.get':

@@ -1,6 +1,7 @@
 import type { Mineflayer } from '../../libs/mineflayer'
 import type { CollectBlockResult } from './collection-tracking'
 
+import { sendBotChat } from '../../libs/mineflayer/chat-sender'
 import { ActionError } from '../../utils/errors'
 import { useLogger } from '../../utils/logger'
 import { breakBlockAt } from '../blocks'
@@ -107,7 +108,7 @@ export async function gatherWood(
     }
 
     logger.log(`Gathering wood... I need to collect ${num} logs.`)
-    mineflayer.bot.chat(`Gathering wood... I need to collect ${num} logs.`)
+    sendBotChat(mineflayer, `Gathering wood... I need to collect ${num} logs.`)
 
     logger.log(`I currently have ${getLogsCount(mineflayer)} logs.`)
 

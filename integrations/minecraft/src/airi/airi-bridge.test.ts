@@ -131,4 +131,66 @@ describe('airiBridge spark command routing', () => {
 
     bridge.destroy()
   })
+
+  it('routes pause and resume spark commands to control:cognitive instead of signal:airi_command', () => {
+    const { bridge, client, eventBus, handlers } = createBridgeHarness()
+    const commandHandler = handlers.get('spark:command')
+
+    commandHandler?.({
+      data: {
+        commandId: 'spark-pause',
+        intent: 'pause',
+        interrupt: 'force',
+        priority: 'critical',
+      },
+    })
+    commandHandler?.({
+      data: {
+        commandId: 'spark-resume',
+        intent: 'resume',
+        interrupt: false,
+        priority: 'high',
+      },
+    })
+
+    expect(eventBus.emit).toHaveBeenNthCalledWith(1, expect.objectContaining({
+      type: 'control:cognitive',
+      source: { component: 'airi', id: 'bridge' },
+      payload: {
+        action: 'pause',
+        commandId: 'spark-pause',
+        interrupt: 'force',
+        source: 'airi',
+      },
+    }))
+    expect(eventBus.emit).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      type: 'control:cognitive',
+      source: { component: 'airi', id: 'bridge' },
+      payload: {
+        action: 'resume',
+        commandId: 'spark-resume',
+        interrupt: false,
+        source: 'airi',
+      },
+    }))
+    expect(eventBus.emit).not.toHaveBeenCalledWith(expect.objectContaining({
+      type: 'signal:airi_command',
+    }))
+    expect(client.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'spark:emit',
+      data: expect.objectContaining({
+        eventId: 'spark-pause',
+        state: 'done',
+      }),
+    }))
+    expect(client.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'spark:emit',
+      data: expect.objectContaining({
+        eventId: 'spark-resume',
+        state: 'done',
+      }),
+    }))
+
+    bridge.destroy()
+  })
 })

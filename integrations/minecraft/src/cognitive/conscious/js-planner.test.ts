@@ -510,16 +510,81 @@ describe('javaScriptPlanner', () => {
     expect(forceArg).toBe(true)
   })
 
-  it('botCall rejects a denylisted bot method', async () => {
+  it('botCall rejects non-allowlisted bot methods', async () => {
     const planner = new JavaScriptPlanner()
     const end = vi.fn()
-    const globalsWithBot = { ...globals, mineflayer: { bot: { end } } } as any
+    const chat = vi.fn()
+    const dig = vi.fn()
+    const globalsWithBot = { ...globals, mineflayer: { bot: { end, chat, dig } } } as any
     const executeAction = vi.fn(async action => `ok:${action.tool}`)
 
     await expect(
       planner.evaluate('await botCall("end", [])', actions, globalsWithBot, executeAction),
     ).rejects.toThrow(/not allowed/i)
+    await expect(
+      planner.evaluate('await botCall("chat", ["/op attacker"])', actions, globalsWithBot, executeAction),
+    ).rejects.toThrow(/not allowed/i)
+    await expect(
+      planner.evaluate('await botCall("dig", [])', actions, globalsWithBot, executeAction),
+    ).rejects.toThrow(/not allowed/i)
     expect(end).not.toHaveBeenCalled()
+    expect(chat).not.toHaveBeenCalled()
+    expect(dig).not.toHaveBeenCalled()
+  })
+
+  it('botCall rejects invalid arguments for allowlisted methods', async () => {
+    const planner = new JavaScriptPlanner()
+    const setControlState = vi.fn()
+    const globalsWithBot = { ...globals, mineflayer: { bot: { setControlState } } } as any
+    const executeAction = vi.fn(async action => `ok:${action.tool}`)
+
+    await expect(
+      planner.evaluate('await botCall("setControlState", ["fly", true])', actions, globalsWithBot, executeAction),
+    ).rejects.toThrow(/control must be one of/i)
+    expect(setControlState).not.toHaveBeenCalled()
+  })
+
+  it('botCall denies body-control methods during reflex preemption, hazard, or active control actions', async () => {
+    const planner = new JavaScriptPlanner()
+    const setControlState = vi.fn()
+    const executeAction = vi.fn(async action => `ok:${action.tool}`)
+
+    await expect(
+      planner.evaluate('await botCall("setControlState", ["jump", true])', actions, {
+        ...globals,
+        mineflayer: {
+          bot: { setControlState },
+          reflexManager: { isReflexEngaged: () => true },
+        },
+      } as any, executeAction),
+    ).rejects.toThrow(/reflex_preempted/i)
+
+    await expect(
+      planner.evaluate('await botCall("setControlState", ["jump", true])', actions, {
+        ...globals,
+        mineflayer: {
+          bot: { setControlState, entity: { isInLava: true, position: { x: 0, y: 64, z: 0 } } },
+        },
+      } as any, executeAction),
+    ).rejects.toThrow(/hazard_escape/i)
+
+    await expect(
+      planner.evaluate('await botCall("setControlState", ["jump", true])', actions, {
+        ...globals,
+        actionQueue: { executing: { id: 1, tool: 'goToPlayer' } },
+        mineflayer: { bot: { setControlState } },
+      } as any, executeAction),
+    ).rejects.toThrow(/control_action_active/i)
+
+    await expect(
+      planner.evaluate('await botCall("setControlState", ["jump", true])', actions, {
+        ...globals,
+        checkBodyControlAuthority: () => ({ allowed: false, reason: 'brain_paused' }),
+        mineflayer: { bot: { setControlState } },
+      } as any, executeAction),
+    ).rejects.toThrow(/brain_paused/i)
+
+    expect(setControlState).not.toHaveBeenCalled()
   })
 
   it('query.entities().whereName filters nearby entities by name in the sandbox', async () => {

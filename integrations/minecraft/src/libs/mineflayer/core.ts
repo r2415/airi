@@ -1,6 +1,7 @@
 import type { Logg } from '@guiiai/logg'
 import type { Bot, BotOptions } from 'mineflayer'
 
+import type { SendChatOptions, SendChatResult } from './chat-sender'
 import type { ConnectionSupervisor } from './connection-supervisor'
 import type { MineflayerPlugin } from './plugin'
 import type { PluginRuntime } from './plugin-runtime'
@@ -12,9 +13,11 @@ import mineflayer from 'mineflayer'
 
 import { useLogg } from '@guiiai/logg'
 
+import { ChatSender } from './chat-sender'
 import { parseCommand } from './command'
 import { Components } from './components'
 import { createConnectionSupervisor } from './connection-supervisor'
+import { isAuthorizedMasterUsername } from './control-authority'
 import { Health } from './health'
 import { Memory } from './memory'
 import { ChatMessageHandler } from './message'
@@ -29,6 +32,10 @@ export interface MineflayerOptions {
     enabled?: boolean
     maxRetries?: number
   }
+  /** Optional owner username used to authorize `#` chat commands. Fails closed when unset. */
+  masterUsername?: string
+  /** Optional custom predicate overriding `masterUsername` authorization for `#` chat commands. */
+  authorizeCommandSender?: (sender: string) => boolean
 }
 
 export class Mineflayer extends EventEmitter<EventHandlers> {
@@ -55,6 +62,7 @@ export class Mineflayer extends EventEmitter<EventHandlers> {
   private logger: Logg
   private commands: Map<string, EventsHandler<'command'>> = new Map()
   private ticker: Ticker = new Ticker()
+  private readonly chatSender: ChatSender
   private readonly commandChatHandler: (username: string, message: string) => void
 
   constructor(options: MineflayerOptions) {
@@ -63,6 +71,11 @@ export class Mineflayer extends EventEmitter<EventHandlers> {
     this.bot = mineflayer.createBot(options.botConfig)
     this.username = options.botConfig.username
     this.logger = useLogg(`Bot:${this.username}`).useGlobalConfig()
+    this.chatSender = new ChatSender({
+      onBlockedCommand: (line) => {
+        this.logger.withFields({ preview: line.slice(0, 64) }).warn('Blocked outgoing chat line starting with "/"')
+      },
+    })
 
     this.pluginRuntime = createPluginRuntime({
       logger: this.logger,
@@ -145,6 +158,11 @@ export class Mineflayer extends EventEmitter<EventHandlers> {
     await this.pluginRuntime.loadPlugin(plugin)
   }
 
+  /** Sends non-cheat chat text through this bot's single outbound {@link ChatSender}. */
+  public sendChat(message: string, options?: SendChatOptions): SendChatResult {
+    return this.chatSender.send(this.bot, message, options)
+  }
+
   public onCommand(commandName: string, cb: EventsHandler<'command'>) {
     this.commands.set(commandName, cb)
   }
@@ -204,6 +222,7 @@ export class Mineflayer extends EventEmitter<EventHandlers> {
 
     const previousBot = this.bot
     previousBot.removeAllListeners()
+    this.chatSender.reset()
 
     try {
       previousBot.quit()
@@ -396,12 +415,23 @@ export class Mineflayer extends EventEmitter<EventHandlers> {
     this.bot.off('chat', this.commandChatHandler)
   }
 
+  private isAuthorizedCommandSender(sender: string): boolean {
+    if (typeof this.options.authorizeCommandSender === 'function')
+      return this.options.authorizeCommandSender(sender)
+    return isAuthorizedMasterUsername(sender, this.options.masterUsername)
+  }
+
   private createCommandChatHandler() {
     return new ChatMessageHandler(this.username).handleChat((sender, message) => {
       const { isCommand, command, args } = parseCommand(sender, message)
 
       if (!isCommand)
         return
+
+      if (!this.isAuthorizedCommandSender(sender)) {
+        this.logger.withFields({ sender, command }).warn('Ignored unauthorized chat command')
+        return
+      }
 
       // Remove the # prefix from command
       const cleanCommand = command.slice(1)
@@ -417,11 +447,11 @@ export class Mineflayer extends EventEmitter<EventHandlers> {
       switch (cleanCommand) {
         case 'help': {
           const commandList = Array.from(this.commands.keys()).concat(['help'])
-          this.bot.chat(`Available commands: ${commandList.map(cmd => `#${cmd}`).join(', ')}`)
+          this.sendChat(`Available commands: ${commandList.map(cmd => `#${cmd}`).join(', ')}`)
           break
         }
         default:
-          this.bot.chat(`Unknown command: ${cleanCommand}`)
+          this.sendChat(`Unknown command: ${cleanCommand}`)
       }
     })
   }

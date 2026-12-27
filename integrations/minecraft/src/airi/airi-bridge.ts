@@ -1,6 +1,7 @@
 import type { Client, ContextUpdate, ModuleAnnouncedEvent } from '@proj-airi/server-sdk'
 
 import type { EventBus } from '../cognitive/event-bus'
+import type { CognitiveControlAction, CognitiveControlEventPayload } from '../libs/mineflayer/control-authority'
 
 import { useLogg } from '@guiiai/logg'
 import { ContextUpdateStrategy } from '@proj-airi/server-sdk'
@@ -50,6 +51,11 @@ export class AiriBridge {
 
       if (!this.commandAvailable) {
         this.sendEmit(cmd.commandId, 'dropped', 'Minecraft bot is offline')
+        return
+      }
+
+      if (cmd.intent === 'pause' || cmd.intent === 'resume') {
+        this.handleControlIntent(cmd, cmd.intent)
         return
       }
 
@@ -192,6 +198,33 @@ export class AiriBridge {
     return () => {
       this.moduleAnnouncedListeners.delete(listener)
     }
+  }
+
+  private handleControlIntent(cmd: SparkCommandData, action: CognitiveControlAction): void {
+    const payload: CognitiveControlEventPayload = Object.freeze({
+      action,
+      commandId: cmd.commandId,
+      interrupt: cmd.interrupt,
+      source: 'airi',
+    })
+
+    this.logger.log('Routing spark:command as trusted cognitive control', {
+      commandId: cmd.commandId,
+      action,
+      interrupt: cmd.interrupt,
+    })
+
+    this.eventBus.emit({
+      type: 'control:cognitive',
+      payload,
+      source: { component: 'airi', id: 'bridge' },
+    })
+
+    this.sendEmit(
+      cmd.commandId,
+      'done',
+      action === 'pause' ? 'Cognitive engine paused' : 'Cognitive engine resumed',
+    )
   }
 
   private handleActionIntent(cmd: SparkCommandData): void {

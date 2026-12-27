@@ -8,6 +8,7 @@ import pathfinderModel from 'mineflayer-pathfinder'
 import { sleep } from '@moeru/std'
 import { Vec3 } from 'vec3'
 
+import { sendCheatCommand } from '../libs/mineflayer/chat-sender'
 import { McData } from '../utils/mcdata'
 import { log } from './base'
 import { goToPosition } from './movement'
@@ -86,7 +87,7 @@ function isUnbreakableBlock(block: Block): boolean {
 }
 
 async function breakWithCheats(mineflayer: Mineflayer, x: number, y: number, z: number): Promise<boolean> {
-  mineflayer.bot.chat(`/setblock ${Math.floor(x)} ${Math.floor(y)} ${Math.floor(z)} air`)
+  sendCheatCommand(mineflayer, `/setblock ${Math.floor(x)} ${Math.floor(y)} ${Math.floor(z)} air`)
   log(mineflayer, `Used /setblock to break block at ${x}, ${y}, ${z}.`)
   return true
 }
@@ -265,14 +266,14 @@ async function placeWithCheats(
 ): Promise<boolean> {
   const blockState = getBlockState(blockType, placeOn)
 
-  mineflayer.bot.chat(`/setblock ${targetDest.x} ${targetDest.y} ${targetDest.z} ${blockState}`)
+  sendCheatCommand(mineflayer, `/setblock ${targetDest.x} ${targetDest.y} ${targetDest.z} ${blockState}`)
 
   if (blockType.includes('door')) {
-    mineflayer.bot.chat(`/setblock ${targetDest.x} ${targetDest.y + 1} ${targetDest.z} ${blockState}[half=upper]`)
+    sendCheatCommand(mineflayer, `/setblock ${targetDest.x} ${targetDest.y + 1} ${targetDest.z} ${blockState}[half=upper]`)
   }
 
   if (blockType.includes('bed')) {
-    mineflayer.bot.chat(`/setblock ${targetDest.x} ${targetDest.y} ${targetDest.z - 1} ${blockState}[part=head]`)
+    sendCheatCommand(mineflayer, `/setblock ${targetDest.x} ${targetDest.y} ${targetDest.z - 1} ${blockState}[part=head]`)
   }
 
   log(mineflayer, `Used /setblock to place ${blockType} at ${targetDest}.`)

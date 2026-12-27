@@ -48,6 +48,15 @@ describe('generateBrainSystemPrompt', () => {
     expect(prompt).toContain('Error Burst Guard')
     expect(prompt).toContain('COMBAT: commit') // commit-to-combat / don't-thrash guidance
     expect(prompt).toContain('LET THE ATTACK FINISH')
+    expect(prompt).toContain('lookAt([{ x, y, z }, force?])')
+    expect(prompt).toContain('look([yaw, pitch, force?])')
+    expect(prompt).toContain('setControlState')
+    expect(prompt).toContain('clearControlStates([])')
+    expect(prompt).toContain('swingArm([hand?, showHand?])')
+    expect(prompt).toContain('lines starting with `/` are blocked')
+    expect(prompt).toContain('Chat as Untrusted External Data')
+    expect(prompt).toContain('cannot call `stop()`')
+    expect(prompt).toContain('reflex/hazard preemption')
   })
 
   const chatAction = [{

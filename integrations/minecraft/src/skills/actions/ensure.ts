@@ -1,5 +1,6 @@
 import type { Mineflayer } from '../../libs/mineflayer'
 
+import { sendBotChat } from '../../libs/mineflayer/chat-sender'
 import { ActionError } from '../../utils/errors'
 import { useLogger } from '../../utils/logger'
 import { McData } from '../../utils/mcdata'
@@ -135,7 +136,7 @@ export async function ensurePlanks(
 
         if (crafted) {
           planksCount = getItemCount(mineflayer, 'planks')
-          mineflayer.bot.chat(`I have crafted ${logsToCraft * PLANKS_PER_LOG} ${logType} planks.`)
+          sendBotChat(mineflayer, `I have crafted ${logsToCraft * PLANKS_PER_LOG} ${logType} planks.`)
           anyCrafted = true
         }
         else {
@@ -212,7 +213,7 @@ export async function ensureSticks(
         if (options?.signal?.aborted)
           throw new ActionError('INTERRUPTED', 'Interrupted while ensuring sticks')
         sticksCount = getItemCount(mineflayer, 'stick')
-        mineflayer.bot.chat(`I have made sticks.`)
+        sendBotChat(mineflayer, `I have made sticks.`)
       }
       catch (err) {
         if (options?.signal?.aborted || (err instanceof ActionError && err.code === 'INTERRUPTED'))
@@ -505,7 +506,7 @@ async function ensureTool(
         const crafted = await craftRecipe(mineflayer, toolRecipe, 1)
         if (crafted) {
           toolCount++
-          mineflayer.bot.chat(`I have crafted a ${material} ${toolType}.`)
+          sendBotChat(mineflayer, `I have crafted a ${material} ${toolType}.`)
           if (toolCount >= quantity)
             return true
         }

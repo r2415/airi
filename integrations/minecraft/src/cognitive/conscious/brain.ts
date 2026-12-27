@@ -5,6 +5,7 @@ import type { AiriBridge } from '../../airi/airi-bridge'
 import type { MinecraftContextService } from '../../airi/minecraft-context-service'
 import type { ConversationUpdateEvent } from '../../debug/types'
 import type { Action } from '../../libs/mineflayer/action'
+import type { BodyControlAuthorityResult, CognitiveControlEventPayload, TurnStopAuthorityResult } from '../../libs/mineflayer/control-authority'
 import type { TaskExecutor } from '../action/task-executor'
 import type { ActionExecutionResult, ActionInstruction } from '../action/types'
 import type { EventBus, TracedEvent } from '../event-bus'
@@ -18,6 +19,8 @@ import type { CancellationToken } from './task-state'
 
 import { config } from '../../composables/config'
 import { DebugService } from '../../debug'
+import { sendBotChat } from '../../libs/mineflayer/chat-sender'
+import { evaluateTurnStopAuthority, isAuthorizedMasterUsername } from '../../libs/mineflayer/control-authority'
 import { ActionError } from '../../utils/errors'
 import { getRemainingCollectionCount, isActionExecutionResult, isCollectActionData, normalizeCancelReason } from '../action/types'
 import { buildConsciousContextView } from './context-view'
@@ -176,6 +179,8 @@ interface ControlActionQueueEntry {
   id: number
   action: ActionInstruction
   sourceTurnId: number
+  untrustedChatOrigin?: boolean
+  originSender?: string
   state: ActionQueueEntryState
   reason?: string
   data?: unknown
@@ -222,6 +227,7 @@ function stringifyForLog(value: unknown): string {
 
 const NO_ACTION_FOLLOWUP_SOURCE_ID = 'brain:no_action_followup'
 const NO_ACTION_BUDGET_ALERT_SOURCE_ID = 'brain:no_action_budget'
+const EMPTY_ORIGIN_PROPAGATION: Readonly<Record<string, never>> = Object.freeze({})
 
 /**
  * Priority tiers for event scheduling (lower = higher priority).
@@ -354,7 +360,10 @@ export class Brain {
   private errorBurstGuardState: ErrorBurstGuardState | null = null
   private errorBurstGuardSuppressUntilTurnId = 0
   private consecutiveDecisionFailures = 0
+  // Keyed by the action object so late completions keep the sender of the turn that started them.
+  private readonly untrustedImmediateActionSenders = new WeakMap<ActionInstruction, string>()
   private unsubscribeEventBus: (() => void) | null = null
+  private unsubscribeControlBus: (() => void) | null = null
   private unsubscribeReflexEngaged: (() => void) | null = null
   private onActionCompleted: ((payload: { action: ActionInstruction, result: unknown }) => void) | null = null
   private onActionCancelled: ((payload: { action: ActionInstruction, result?: unknown }) => void) | null = null
@@ -383,9 +392,54 @@ export class Brain {
       this.enqueueEvent(bot, {
         type: 'perception',
         payload: event.payload,
-        source: { type: event.payload.sourceId === 'airi' ? 'airi' : 'minecraft', id: event.payload.sourceId ?? 'perception' },
+        // Only typed AIRI directives carry source type 'airi'; a player named 'airi' remains 'minecraft'.
+        source: { type: event.payload.type === 'airi_command' ? 'airi' : 'minecraft', id: event.payload.sourceId ?? 'perception' },
         timestamp: Date.now(),
       }).catch(err => this.deps.logger.withError(err).error('Brain: Failed to process perception event'))
+    })
+
+    // Trusted control channel (for example AIRI `spark:command` pause/resume). Bypasses LLM turns
+    // and executes even while paused so remote pause/resume remains responsive.
+    this.unsubscribeControlBus = this.deps.eventBus.subscribe<CognitiveControlEventPayload>('control:cognitive', (event) => {
+      if (event.source.component !== 'airi' || event.payload?.source !== 'airi') {
+        this.deps.logger.warn(`Brain: Ignored untrusted control:cognitive event from ${event.source.component}:${event.source.id ?? 'unknown'}`)
+        return
+      }
+
+      const { action, commandId, interrupt } = event.payload
+      if (action === 'pause') {
+        this.setPaused(true)
+        if (interrupt === 'force' && this.activeControlAction) {
+          this.stopCancelledControlActionIds.add(this.activeControlAction.id)
+          this.currentCancellationToken?.cancel('user_stop')
+          try {
+            bot.interrupt?.('airi_pause')
+          }
+          catch (err) {
+            this.deps.logger.withError(err as Error).warn('Brain: Failed to interrupt mineflayer during AIRI pause')
+          }
+        }
+      }
+      else if (action === 'resume') {
+        this.setPaused(false)
+      }
+      else {
+        return
+      }
+
+      this.appendLlmLog({
+        turnId: this.turnCounter,
+        kind: 'scheduler',
+        eventType: 'system_alert',
+        sourceType: 'airi',
+        sourceId: event.source.id ?? 'bridge',
+        tags: ['scheduler', 'control', action],
+        text: `Applied trusted cognitive control: ${action} (commandId=${commandId})`,
+        metadata: {
+          commandId,
+          interrupt,
+        },
+      })
     })
 
     // Action telemetry logger
@@ -417,6 +471,7 @@ export class Brain {
       }
 
       if (action.tool === 'chat' && action.params?.feedback === true) {
+        const untrustedSender = this.untrustedImmediateActionSenders.get(action)
         this.enqueueEvent(bot, {
           type: 'feedback',
           payload: {
@@ -426,6 +481,10 @@ export class Brain {
             data: payloadData,
             action,
             result,
+            ...(untrustedSender !== undefined && {
+              untrustedChatOrigin: true,
+              originSender: untrustedSender,
+            }),
           },
           source: { type: 'system', id: 'executor' },
           timestamp: Date.now(),
@@ -494,6 +553,10 @@ export class Brain {
     if (this.unsubscribeEventBus) {
       this.unsubscribeEventBus()
       this.unsubscribeEventBus = null
+    }
+    if (this.unsubscribeControlBus) {
+      this.unsubscribeControlBus()
+      this.unsubscribeControlBus = null
     }
     if (this.unsubscribeReflexEngaged) {
       this.unsubscribeReflexEngaged()
@@ -827,6 +890,8 @@ export class Brain {
     mineflayerOverride?: MineflayerWithAgents | null,
   ) {
     const mineflayer = mineflayerOverride ?? this.runtimeMineflayer
+    // Bind authority to the triggering event, so a late sandbox bridge call cannot use the next turn's authority.
+    const turnAuthority = this.resolveTurnStopAuthority(event)
     return {
       event,
       snapshot,
@@ -839,10 +904,29 @@ export class Brain {
       actionQueue: this.getActionQueueSnapshot(),
       noActionBudget: this.getNoActionBudgetState(),
       errorBurstGuard: this.errorBurstGuardState ? { ...this.errorBurstGuardState } : null,
-      setNoActionBudget: (value: number) => this.setNoActionFollowupBudget(value),
+      setNoActionBudget: (value: number) => {
+        if (!turnAuthority.allowed) {
+          throw new ActionError(
+            'PERMISSION_DENIED',
+            `setNoActionBudget() is not allowed for turns triggered by untrusted player chat (sender: ${turnAuthority.sender})`,
+            { sender: turnAuthority.sender, reason: turnAuthority.reason },
+          )
+        }
+        return this.setNoActionFollowupBudget(value)
+      },
       getNoActionBudget: () => this.getNoActionBudgetState(),
-      forgetConversation: () => this.forgetConversation(),
+      forgetConversation: () => {
+        if (!turnAuthority.allowed) {
+          throw new ActionError(
+            'PERMISSION_DENIED',
+            `forget_conversation() is not allowed for turns triggered by untrusted player chat (sender: ${turnAuthority.sender})`,
+            { sender: turnAuthority.sender, reason: turnAuthority.reason },
+          )
+        }
+        return this.forgetConversation()
+      },
       history: this.historyRuntime,
+      checkBodyControlAuthority: () => this.checkBodyControlAuthority(turnAuthority),
       notifyAiri: (headline: string, note?: string, urgency?: 'immediate' | 'soon' | 'later') =>
         this.deps.airiBridge.sendNotify(headline, note, urgency),
       updateAiriContext: (text: string, hints?: string[], lane?: string) =>
@@ -936,7 +1020,7 @@ export class Brain {
       : `[debug] no-action follow-up blocked due to stagnant eval loop.`
 
     try {
-      bot.bot.chat(message)
+      sendBotChat(bot, message)
     }
     catch (err) {
       this.deps.logger.withError(err as Error).warn('Brain: Failed to send no-action budget debug chat')
@@ -971,10 +1055,13 @@ export class Brain {
   } {
     const turnIds: number[] = []
     const seen = new Set<number>()
+    const ignoreUntrustedChat = Boolean(config.bot.masterUsername?.trim()) || this.hasActiveOrPendingControlWork()
 
     for (let index = this.llmLogEntries.length - 1; index >= 0; index--) {
       const entry = this.llmLogEntries[index]
       if (!entry || entry.kind !== 'turn_input')
+        continue
+      if (ignoreUntrustedChat && entry.tags.includes('untrusted_chat'))
         continue
       if (seen.has(entry.turnId))
         continue
@@ -1025,6 +1112,10 @@ export class Brain {
     if (turnId <= this.errorBurstGuardSuppressUntilTurnId)
       return
 
+    const triggerAuthority = this.resolveTurnStopAuthority(event)
+    if (!triggerAuthority.allowed && (Boolean(config.bot.masterUsername?.trim()) || this.hasActiveOrPendingControlWork()))
+      return
+
     const { recentTurnIds, errorTurnIds, summaries } = this.collectRecentErrorTurns(ERROR_BURST_WINDOW_TURNS)
     if (errorTurnIds.length < ERROR_BURST_THRESHOLD)
       return
@@ -1067,6 +1158,10 @@ export class Brain {
         errorTurnCount: errorTurnIds.length,
         recentErrorSummary,
         guidance: 'Too many recent errors. Call giveUp(...) and send one chat explanation.',
+        ...(!triggerAuthority.allowed && {
+          untrustedChatOrigin: true,
+          originSender: triggerAuthority.sender,
+        }),
       },
       source: { type: 'system', id: ERROR_BURST_GUARD_SOURCE_ID },
       timestamp: Date.now(),
@@ -1258,6 +1353,8 @@ export class Brain {
     preceding: ControlActionQueueEntry,
     pending: ControlActionQueueEntry,
   ): boolean {
+    if (preceding.untrustedChatOrigin && !pending.untrustedChatOrigin)
+      return false
     if (RESOURCE_PRODUCING_TOOLS.has(preceding.action.tool) && RESOURCE_DEPENDENT_TOOLS.has(pending.action.tool))
       return true
     return pending.sourceTurnId === preceding.sourceTurnId
@@ -1304,6 +1401,7 @@ export class Brain {
     bot: MineflayerWithAgents,
     action: ActionInstruction,
     sourceTurnId: number,
+    stopAuthority: TurnStopAuthorityResult = { allowed: true },
   ): Promise<unknown> {
     const queueSize = this.pendingControlActions.length + (this.activeControlAction ? 1 : 0)
     if (queueSize >= MAX_QUEUED_CONTROL_ACTIONS) {
@@ -1317,6 +1415,10 @@ export class Brain {
         params: this.cloneActionParams(action.params),
       },
       sourceTurnId,
+      ...(!stopAuthority.allowed && {
+        untrustedChatOrigin: true,
+        originSender: stopAuthority.sender,
+      }),
       state: 'pending',
       enqueuedAt: Date.now(),
     }
@@ -1357,6 +1459,36 @@ export class Brain {
     return Boolean(this.deps.reflexManager.isDisconnected?.())
   }
 
+  private hasActiveOrPendingControlWork(): boolean {
+    return this.activeControlAction !== null || this.pendingControlActions.length > 0
+  }
+
+  private checkBodyControlAuthority(turnAuthority: TurnStopAuthorityResult): BodyControlAuthorityResult {
+    if (this.isBotDisconnected())
+      return { allowed: false, reason: 'bot_disconnected' }
+    if (this.paused)
+      return { allowed: false, reason: 'brain_paused' }
+    if (!turnAuthority.allowed) {
+      return {
+        allowed: false,
+        reason: 'untrusted_chat',
+        detail: turnAuthority.sender,
+      }
+    }
+    if (this.isReflexEngaged())
+      return { allowed: false, reason: 'reflex_preempted' }
+    if (this.activeControlAction !== null || this.isActionWorkerRunning) {
+      return {
+        allowed: false,
+        reason: 'control_action_active',
+        detail: this.activeControlAction
+          ? `${this.activeControlAction.action.tool}#${this.activeControlAction.id}`
+          : 'action_worker_running',
+      }
+    }
+    return { allowed: true }
+  }
+
   private canRunControlActions(bot?: MineflayerWithAgents | null): boolean {
     return Boolean(bot ?? this.runtimeMineflayer)
       && !this.paused
@@ -1390,6 +1522,7 @@ export class Brain {
           break
 
         const entry = this.pendingControlActions.shift()!
+        const originPropagation = this.getQueueEntryOriginPropagation(entry)
         entry.state = 'executing'
         entry.startedAt = Date.now()
         this.activeControlAction = entry
@@ -1409,7 +1542,7 @@ export class Brain {
         })
 
         const actionDef = this.deps.taskExecutor.getAvailableActions().find(item => item.name === entry.action.tool)
-        if (actionDef?.followControl === 'detach')
+        if (actionDef?.followControl === 'detach' && !entry.untrustedChatOrigin)
           this.deps.reflexManager.clearFollowTarget()
 
         const cancellationToken = createCancellationToken()
@@ -1484,6 +1617,7 @@ export class Brain {
                   actionId: entry.id,
                   clearedPendingCount,
                 },
+                ...originPropagation,
               },
               source: { type: 'system', id: 'executor' },
               timestamp: Date.now(),
@@ -1544,6 +1678,7 @@ export class Brain {
                   actionId: entry.id,
                   clearedPendingCount,
                 },
+                ...originPropagation,
               },
               source: { type: 'system', id: 'executor' },
               timestamp: Date.now(),
@@ -1561,7 +1696,13 @@ export class Brain {
             entry.finishedAt = Date.now()
             this.pushRecentControlAction(entry)
 
-            const clearedPendingCount = this.clearPendingControlActions('cancelled', 'preceding_action_failed')
+            const clearedPendingCount = entry.untrustedChatOrigin
+              ? this.clearPendingControlActionsMatching(
+                  pending => Boolean(pending.untrustedChatOrigin),
+                  'cancelled',
+                  'preceding_action_failed',
+                )
+              : this.clearPendingControlActions('cancelled', 'preceding_action_failed')
             this.completedControlActionsSinceLastFeedback = 0
             this.activeControlAction = null
             this.touchActionQueue()
@@ -1597,6 +1738,7 @@ export class Brain {
                   failedActionId: entry.id,
                   clearedPendingCount,
                 },
+                ...originPropagation,
               },
               source: { type: 'system', id: 'executor' },
               timestamp: Date.now(),
@@ -1642,6 +1784,7 @@ export class Brain {
                   queueDrained: true,
                   completedCount,
                 },
+                ...originPropagation,
               },
               source: { type: 'system', id: 'executor' },
               timestamp: Date.now(),
@@ -1706,6 +1849,7 @@ export class Brain {
                     actionId: entry.id,
                     clearedPendingCount,
                   },
+                  ...originPropagation,
                 },
                 source: { type: 'system', id: 'executor' },
                 timestamp: Date.now(),
@@ -1730,7 +1874,13 @@ export class Brain {
           entry.finishedAt = Date.now()
           this.pushRecentControlAction(entry)
 
-          const clearedCount = this.clearPendingControlActions('cancelled', 'preceding_action_failed')
+          const clearedCount = entry.untrustedChatOrigin
+            ? this.clearPendingControlActionsMatching(
+                pending => Boolean(pending.untrustedChatOrigin),
+                'cancelled',
+                'preceding_action_failed',
+              )
+            : this.clearPendingControlActions('cancelled', 'preceding_action_failed')
           this.completedControlActionsSinceLastFeedback = 0
           this.activeControlAction = null
           this.touchActionQueue()
@@ -1764,6 +1914,7 @@ export class Brain {
                 failedActionId: entry.id,
                 clearedPendingCount: clearedCount,
               },
+              ...originPropagation,
             },
             source: { type: 'system', id: 'executor' },
             timestamp: Date.now(),
@@ -1840,6 +1991,47 @@ export class Brain {
     }
   }
 
+  private getQueueEntryOriginPropagation(
+    entry: Pick<ControlActionQueueEntry, 'untrustedChatOrigin' | 'originSender'>,
+  ): { untrustedChatOrigin: true, originSender: string } | Readonly<Record<string, never>> {
+    if (!entry.untrustedChatOrigin)
+      return EMPTY_ORIGIN_PROPAGATION
+    return {
+      untrustedChatOrigin: true,
+      originSender: entry.originSender?.trim() || 'unknown',
+    }
+  }
+
+  private resolveTurnStopAuthority(event: BotEvent): TurnStopAuthorityResult {
+    const payload = event.payload && typeof event.payload === 'object'
+      ? event.payload as Record<string, unknown>
+      : undefined
+    const signalType = event.type === 'perception' && typeof payload?.type === 'string'
+      ? payload.type
+      : undefined
+    const metadata = payload?.metadata && typeof payload.metadata === 'object'
+      ? payload.metadata as Record<string, unknown>
+      : undefined
+    const sender = typeof metadata?.username === 'string' && metadata.username.trim().length > 0
+      ? metadata.username
+      : typeof payload?.sourceId === 'string' && payload.sourceId.trim().length > 0
+        ? payload.sourceId
+        : event.source.id
+    const untrustedChatOrigin = payload?.untrustedChatOrigin === true
+    const originSender = typeof payload?.originSender === 'string'
+      ? payload.originSender
+      : undefined
+
+    return evaluateTurnStopAuthority({
+      eventType: event.type,
+      signalType,
+      sender,
+      masterUsername: config.bot.masterUsername,
+      untrustedChatOrigin,
+      originSender,
+    })
+  }
+
   private queueNoActionFollowup(
     bot: MineflayerWithAgents,
     triggeringEvent: BotEvent,
@@ -1847,6 +2039,10 @@ export class Brain {
     returnValue: string | undefined,
     logs: string[],
   ): void {
+    const triggerAuthority = this.resolveTurnStopAuthority(triggeringEvent)
+    const originPropagation = !triggerAuthority.allowed
+      ? { untrustedChatOrigin: true, originSender: triggerAuthority.sender }
+      : {}
     const signature = this.buildNoActionSignature(returnValue, logs)
     const budgetBefore = this.noActionFollowupBudgetRemaining
     if (signature === this.noActionFollowupLastSignature)
@@ -1895,6 +2091,7 @@ export class Brain {
           logs: logs.slice(-3),
           noActionBudget: this.getNoActionBudgetState(),
           guidance: 'No-action follow-up budget exhausted. Abandon this approach or call setNoActionBudget(n) for this scenario.',
+          ...originPropagation,
         },
         source: { type: 'system', id: NO_ACTION_BUDGET_ALERT_SOURCE_ID },
         timestamp: Date.now(),
@@ -1916,6 +2113,7 @@ export class Brain {
         returnValue: returnValue ?? 'undefined',
         logs: logs.slice(-3),
         noActionBudget: this.getNoActionBudgetState(),
+        ...originPropagation,
       },
       source: { type: 'system', id: NO_ACTION_FOLLOWUP_SOURCE_ID },
       timestamp: Date.now(),
@@ -2169,6 +2367,7 @@ export class Brain {
     }
 
     const turnId = ++this.turnCounter
+    const stopAuthority = this.resolveTurnStopAuthority(event)
     this.maybeActivateErrorBurstGuard(bot, event, turnId)
 
     // 0. Build Context View
@@ -2207,7 +2406,7 @@ export class Brain {
       eventType: event.type,
       sourceType: event.source.type,
       sourceId: event.source.id,
-      tags: ['input', event.type],
+      tags: ['input', event.type, ...(!stopAuthority.allowed ? ['untrusted_chat'] : [])],
       text: truncateForPrompt(userMessage, 600),
       metadata: {
         queueLength: this.queue.length,
@@ -2467,6 +2666,31 @@ export class Brain {
         ? `return (\n${normalizedLlmCode}\n)`
         : normalizedLlmCode
 
+      let policyDeniedCount = 0
+      const denyUntrustedAction = (toolName: string): never => {
+        policyDeniedCount++
+        const sender = stopAuthority.allowed ? 'unknown' : stopAuthority.sender
+        const reason = stopAuthority.allowed ? 'untrusted_chat' : stopAuthority.reason
+        this.appendLlmLog({
+          turnId,
+          kind: 'scheduler',
+          eventType: event.type,
+          sourceType: event.source.type,
+          sourceId: event.source.id,
+          tags: ['scheduler', 'control', 'denied', toolName],
+          text: `Denied ${toolName}() for untrusted player chat (sender=${sender})`,
+          metadata: {
+            sender,
+            reason,
+          },
+        })
+        throw new ActionError(
+          'PERMISSION_DENIED',
+          `${toolName}() is not allowed for turns triggered by untrusted player chat (sender: ${sender})`,
+          { sender, reason },
+        )
+      }
+
       const runResult = await this.repl.evaluate(
         codeToEvaluate,
         this.deps.taskExecutor.getAvailableActions(),
@@ -2474,25 +2698,46 @@ export class Brain {
         async (action: ActionInstruction) => {
           const actionDef = actionDefs.get(action.tool)
           if (action.tool === 'stop') {
+            if (!stopAuthority.allowed)
+              denyUntrustedAction('stop')
             return this.executeStopAction(bot, turnId)
           }
 
+          if (action.tool === 'giveUp' && !stopAuthority.allowed && (this.errorBurstGuardState === null || this.hasActiveOrPendingControlWork()))
+            denyUntrustedAction('giveUp')
+
+          if ((action.tool === 'clearFollowTarget' || action.tool === 'followPlayer') && !stopAuthority.allowed)
+            denyUntrustedAction(action.tool)
+
           const isControlAction = this.isQueueConsumingControlAction(action, actionDef)
-          if (isControlAction)
-            return this.enqueueControlAction(bot, action, turnId)
+          if (isControlAction) {
+            if (!stopAuthority.allowed && (Boolean(config.bot.masterUsername?.trim()) || this.hasActiveOrPendingControlWork()))
+              denyUntrustedAction(action.tool)
+            return this.enqueueControlAction(bot, action, turnId, stopAuthority)
+          }
 
-          if (actionDef?.followControl === 'detach')
+          if (actionDef?.followControl === 'detach') {
+            if (!stopAuthority.allowed)
+              denyUntrustedAction(action.tool)
             this.deps.reflexManager.clearFollowTarget()
+          }
 
+          // An un-awaited call can complete after this turn ends, so tag the action itself.
+          if (!stopAuthority.allowed)
+            this.untrustedImmediateActionSenders.set(action, stopAuthority.sender)
           return this.executeImmediateAction(action)
         },
       )
       this.consecutiveDecisionFailures = 0
 
+      const rawErrorCount = runResult.actions.filter(item => !item.ok).length
+      // Exclude policy denials from error-burst accounting so repeated denied stop() calls cannot trip giveUp.
+      const effectiveErrorCount = Math.max(0, rawErrorCount - policyDeniedCount)
+
       this.lastReplOutcome = {
         actionCount: runResult.actions.length,
         okCount: runResult.actions.filter(item => item.ok).length,
-        errorCount: runResult.actions.filter(item => !item.ok).length,
+        errorCount: effectiveErrorCount,
         returnValue: runResult.returnValue,
         logs: runResult.logs.slice(-3),
         updatedAt: Date.now(),
@@ -2506,14 +2751,16 @@ export class Brain {
         tags: [
           'repl',
           runResult.actions.length === 0 ? 'no_actions' : 'actions',
-          runResult.actions.some(item => !item.ok) ? 'error' : 'ok',
+          effectiveErrorCount > 0 ? 'error' : 'ok',
+          ...(policyDeniedCount > 0 ? ['policy_denied'] : []),
         ],
         text: `actions=${runResult.actions.length} return=${runResult.returnValue ?? 'undefined'}`,
         metadata: {
           returnValue: runResult.returnValue,
           actionCount: runResult.actions.length,
           okCount: runResult.actions.filter(item => item.ok).length,
-          errorCount: runResult.actions.filter(item => !item.ok).length,
+          errorCount: effectiveErrorCount,
+          policyDeniedCount,
           actions: runResult.actions.map(item => ({
             tool: item.action.tool,
             ok: item.ok,
@@ -2599,12 +2846,37 @@ export class Brain {
 
       this.consecutiveDecisionFailures++
       if (this.consecutiveDecisionFailures >= MAX_CONSECUTIVE_DECISION_FAILURES) {
-        this.stopAfterDecisionFailures(bot, event, turnId)
+        if (!stopAuthority.allowed && (Boolean(config.bot.masterUsername?.trim()) || this.hasActiveOrPendingControlWork())) {
+          this.consecutiveDecisionFailures = 0
+          this.appendLlmLog({
+            turnId,
+            kind: 'scheduler',
+            eventType: event.type,
+            sourceType: event.source.type,
+            sourceId: event.source.id,
+            tags: ['scheduler', 'decision_failures', 'suppressed'],
+            text: `Suppressed giveUp after decision failures on untrusted player chat turn (sender=${stopAuthority.sender})`,
+            metadata: {
+              sender: stopAuthority.sender,
+              reason: stopAuthority.reason,
+            },
+          })
+        }
+        else {
+          this.stopAfterDecisionFailures(bot, event, turnId)
+        }
       }
       else {
         void this.enqueueEvent(bot, {
           type: 'feedback',
-          payload: { status: 'failure', error: augmentedError },
+          payload: {
+            status: 'failure',
+            error: augmentedError,
+            ...(!stopAuthority.allowed && {
+              untrustedChatOrigin: true,
+              originSender: stopAuthority.sender,
+            }),
+          },
           source: { type: 'system', id: 'brain' },
           timestamp: Date.now(),
         })
@@ -2620,7 +2892,16 @@ export class Brain {
     if (event.type === 'perception') {
       const signal = event.payload as PerceptionSignal
       if (signal.type === 'chat_message') {
-        parts.push(`[EVENT] ${signal.description}`)
+        const sender = typeof signal.metadata?.username === 'string' && signal.metadata.username.trim().length > 0
+          ? signal.metadata.username
+          : (signal.sourceId ?? 'unknown')
+        const rawMessage = typeof signal.metadata?.message === 'string'
+          ? signal.metadata.message
+          : signal.description
+        const isMaster = isAuthorizedMasterUsername(sender, config.bot.masterUsername)
+        const role = isMaster ? 'master' : 'untrusted_player'
+        // Escape sender and message as JSON on one line so player chat cannot spoof header markers.
+        parts.push(`[EVENT] External Player Chat (sender=${JSON.stringify(sender)}, role=${role}, untrusted_data=true): ${JSON.stringify(rawMessage)}`)
       }
       else {
         parts.push(`[EVENT] Perception Signal: ${signal.description}`)
@@ -2723,7 +3004,7 @@ export class Brain {
 
     try {
       const suffix = reason ? `: ${reason}` : ''
-      bot.bot.chat(`[debug] Gave up${suffix}. Waiting for player input.`)
+      sendBotChat(bot, `[debug] Gave up${suffix}. Waiting for player input.`, { priority: 'urgent' })
     }
     catch (err) {
       this.deps.logger.withError(err as Error).warn('Brain: Failed to announce giveUp to chat')

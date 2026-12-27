@@ -11,6 +11,7 @@ export type ActionErrorCode
     | 'PLACEMENT_FAILED'
     | 'ACTIVATION_FAILED'
     | 'SYNC_ONLY'
+    | 'PERMISSION_DENIED'
 
 export class ActionError extends Error {
   public readonly code: ActionErrorCode

@@ -5,6 +5,8 @@ import fs, { readFileSync } from 'node:fs'
 import { env } from 'node:process'
 import { fileURLToPath } from 'node:url'
 
+import { formatBotCallAllowlistForPrompt } from '../../../libs/mineflayer/control-authority'
+
 const templatePath = fileURLToPath(new URL('./brain-prompt.md', import.meta.url))
 
 let cachedTemplate: string | null = null
@@ -169,6 +171,7 @@ export function generateBrainSystemPrompt(availableActions: Action[], options: B
   const template = ensureTemplateLoaded()
   const rendered = renderTemplate(template, {
     toolsFormatted,
+    botCallAllowlist: formatBotCallAllowlistForPrompt(),
   })
 
   const master = options.masterUsername?.trim()

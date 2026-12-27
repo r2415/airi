@@ -15,7 +15,7 @@ import { config, initEnv } from './composables/config'
 import { MinecraftRuntimeConfigManager } from './composables/runtime-config'
 import { DebugService } from './debug'
 import { setupMineflayerViewer } from './debug/mineflayer-viewer'
-import { Mineflayer, wrapPlugin } from './libs/mineflayer'
+import { isAuthorizedMasterUsername, Mineflayer, wrapPlugin } from './libs/mineflayer'
 import { MinecraftBotRuntime } from './minecraft-bot-runtime'
 import { initLogger, useLogger } from './utils/logger'
 
@@ -120,6 +120,7 @@ async function main() {
             enabled: true,
             maxRetries: 5,
           },
+          authorizeCommandSender: sender => isAuthorizedMasterUsername(sender, config.bot.masterUsername),
         })
 
         if (config.debug.viewer && !viewerInitialized) {

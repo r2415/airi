@@ -10,6 +10,7 @@ import { errorMessageFrom, sleep } from '@moeru/std'
 import { randomInt } from 'es-toolkit'
 import { Vec3 } from 'vec3'
 
+import { sendCheatCommand } from '../libs/mineflayer/chat-sender'
 import { useLogger } from '../utils/logger'
 import { log } from './base'
 import { patchedGoto } from './patched-goto'
@@ -49,7 +50,7 @@ export async function goToPosition(
   }
 
   if (mineflayer.allowCheats) {
-    mineflayer.bot.chat(`/tp @s ${x} ${y} ${z}`)
+    sendCheatCommand(mineflayer, `/tp @s ${x} ${y} ${z}`)
     log(mineflayer, `Teleported to ${x}, ${y}, ${z}.`)
     return {
       ok: true,
@@ -149,7 +150,7 @@ export async function goToPlayer(
   options: { onProgress?: (info: PathfindProgressInfo) => void } = {},
 ): Promise<PathfindResult> {
   if (mineflayer.allowCheats) {
-    mineflayer.bot.chat(`/tp @s ${username}`)
+    sendCheatCommand(mineflayer, `/tp @s ${username}`)
     log(mineflayer, `Teleported to ${username}.`)
     return {
       ok: true,

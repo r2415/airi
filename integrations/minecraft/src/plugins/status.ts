@@ -1,5 +1,6 @@
 import type { MineflayerPlugin } from '../libs/mineflayer/plugin'
 
+import { sendBotChat } from '../libs/mineflayer/chat-sender'
 import { useLogger } from '../utils/logger'
 
 export function Status(): MineflayerPlugin {
@@ -11,7 +12,7 @@ export function Status(): MineflayerPlugin {
       bot.onCommand('status', () => {
         logger.log('Status command received')
         const status = bot.status.toOneLiner()
-        bot.bot.chat(status)
+        sendBotChat(bot, status)
       })
     },
   }

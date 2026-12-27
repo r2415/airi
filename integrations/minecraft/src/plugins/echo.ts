@@ -1,5 +1,6 @@
 import type { MineflayerPlugin } from '../libs/mineflayer/plugin'
 
+import { sendBotChat } from '../libs/mineflayer/chat-sender'
 import { ChatMessageHandler } from '../libs/mineflayer/message'
 import { useLogger } from '../utils/logger'
 
@@ -10,7 +11,7 @@ export function Echo(): MineflayerPlugin {
     spawned(mineflayer) {
       const onChatHandler = new ChatMessageHandler(mineflayer.username).handleChat((username, message) => {
         logger.withFields({ username, message }).log('Chat message received')
-        mineflayer.bot.chat(message)
+        sendBotChat(mineflayer, message)
       })
 
       this.beforeCleanup = () => {

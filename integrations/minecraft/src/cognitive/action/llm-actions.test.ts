@@ -202,3 +202,28 @@ describe('llm-actions collectBlocks', () => {
     })
   })
 })
+
+describe('llm-actions chat', () => {
+  function getChatAction() {
+    const action = actionsList.find(item => item.name === 'chat')
+    if (!action)
+      throw new Error('chat action missing')
+    return action
+  }
+
+  it('sends normal chat messages and blocks server commands starting with "/"', () => {
+    const chat = vi.fn()
+    const mineflayer = { bot: { chat } } as any
+    const perform = getChatAction().perform(mineflayer)
+
+    expect(perform('Hello master!')).toBe('Sent message: "Hello master!"')
+    expect(chat).toHaveBeenCalledWith('Hello master!')
+
+    expect(() => perform('/op attacker')).toThrow(/server commands starting with "\/"/i)
+    expect(chat).toHaveBeenCalledTimes(1)
+
+    expect(perform('safe line\n/tp @s 0 0 0')).toBe('Sent message: "safe line" (blocked 1 command line(s))')
+    expect(chat).toHaveBeenLastCalledWith('safe line')
+    expect(chat).toHaveBeenCalledTimes(2)
+  })
+})

@@ -5,6 +5,7 @@ import type { CollectActionData } from './types'
 import { Vec3 } from 'vec3'
 import { z } from 'zod'
 
+import { sendBotChat } from '../../libs/mineflayer/chat-sender'
 import { matchesBlockAlias } from '../../skills/actions/block-type-normalizer'
 import { collectBlock } from '../../skills/actions/collect-block'
 import { discard, equip, putInChest, takeFromChest } from '../../skills/actions/inventory'
@@ -37,8 +38,23 @@ export const actionsList: Action[] = [
       feedback: z.boolean().default(false).describe('Whether to emit FEEDBACK for this chat action. Keep false for normal conversation to avoid feedback loops.'),
     }),
     perform: mineflayer => (message: string): string => {
-      mineflayer.bot.chat(message)
-      return `Sent message: "${message}"`
+      const result = sendBotChat(mineflayer, message)
+      if (result.blockedLines.length > 0 && result.sentLines.length === 0) {
+        throw new ActionError(
+          'PERMISSION_DENIED',
+          'Chat message blocked: server commands starting with "/" are not allowed',
+          { blockedCount: result.blockedLines.length },
+        )
+      }
+      if (result.sentLines.length === 0) {
+        return result.skippedDuplicates.length > 0
+          ? 'Skipped duplicate chat message'
+          : 'Skipped empty chat message'
+      }
+      const blockedSuffix = result.blockedLines.length > 0
+        ? ` (blocked ${result.blockedLines.length} command line(s))`
+        : ''
+      return `Sent message: "${result.sentLines.join(' ')}"${blockedSuffix}`
     },
   },
   {
